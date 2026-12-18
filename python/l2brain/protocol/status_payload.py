@@ -20,6 +20,11 @@ def status_payload(state: ServiceState, *, message_type: str) -> dict[str, Any]:
         "integrity_ok": integrity == "ok",
         "signal_state": state.signal_state,
         "dropped_events": state.dropped_events,
+        "ingest_queue_depth": state.ingest_queue_depth,
+        "events_queued": state.events_queued,
+        "hud_mode": state.hud_mode,
+        "active_opportunity_id": state.active_opportunity_id,
+        "server_error": state.dropped_events > 0 or state.data_integrity != "ok",
     }
 
 

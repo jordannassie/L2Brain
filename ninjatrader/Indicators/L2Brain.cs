@@ -5,12 +5,17 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
 using System.Globalization;
+using System.Linq;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using NinjaTrader.Cbi;
 using NinjaTrader.Data;
+using NinjaTrader.Gui.Chart;
 using NinjaTrader.Gui.Tools;
 using NinjaTrader.NinjaScript;
 using NinjaTrader.NinjaScript.DrawingTools;
@@ -46,27 +51,51 @@ namespace NinjaTrader.NinjaScript.Indicators
 		private DateTime lastServerStatusUtc = DateTime.MinValue;
 		private DateTime lastDashRenderUtc = DateTime.MinValue;
 		private ServerStatus serverStatus = new ServerStatus();
+		private PredictionState activePrediction = new PredictionState();
+		private bool aiSignalsEnabled = true;
+		private bool chartHooksAttached;
+		private Grid wpfHud;
+		private Account simAccount;
+		private string activeEntryOrderId = string.Empty;
+		private bool inPosition;
+		private double positionAvgPrice;
+		private int positionQty;
+		private bool isLongPosition;
 
 		private sealed class ServerStatus
 		{
 			public bool TcpConnected;
-			public bool ServiceConnected;
 			public long DepthEvents;
 			public long TradeEvents;
 			public string ModelStatus = "no_model";
 			public string Integrity = "idle";
-			public bool IntegrityOk;
+			public bool IntegrityOk = true;
 			public string SignalState = "none";
+			public string HudMode = "recording";
+			public long DroppedEvents;
+		}
+
+		private sealed class PredictionState
+		{
+			public bool Active;
+			public string OpportunityId = string.Empty;
+			public string Direction = "wait";
+			public double Entry;
+			public double Stop;
+			public double Target;
+			public double PTarget;
+			public double PFill;
+			public long ExpiresTsMs;
 		}
 
 		private enum HudVisualState
 		{
-			Disconnected,
-			IntegrityFail,
-			RecordingNoModel,
-			ModelWaiting,
+			Error,
+			Recording,
+			Waiting,
 			TradeBuy,
-			TradeSell
+			TradeSell,
+			Position
 		}
 
 		protected override void OnStateChange()
@@ -88,6 +117,9 @@ namespace NinjaTrader.NinjaScript.Indicators
 				DashboardPosition = TextPosition.TopRight;
 				HeartbeatSeconds = 2;
 				StatusStaleSeconds = 8;
+				EnableSimExecution = false;
+				RequiredSimAccount = "Sim101";
+				EnableHotkeys = true;
 			}
 			else if (State == State.Configure)
 			{
@@ -99,12 +131,20 @@ namespace NinjaTrader.NinjaScript.Indicators
 			{
 				if (EnableSender)
 					StartSenderLoop();
+				AttachChartHooks();
 			}
 			else if (State == State.Terminated)
 			{
+				SendGoodbye();
 				StopSenderLoop();
+				DetachChartHooks();
 				DisconnectBrain();
+				ClearPreviewDrawings();
 				RemoveDrawObject("L2BrainHud");
+			}
+			else if (State == State.Realtime)
+			{
+				simAccount = Account.All.FirstOrDefault(a => a != null && a.Name == RequiredSimAccount);
 			}
 		}
 
@@ -182,25 +222,42 @@ namespace NinjaTrader.NinjaScript.Indicators
 
 		private void RenderDashboard()
 		{
+			ExpirePredictionIfNeeded();
 			ServerStatus snap = GetStatusSnapshot();
 			HudVisualState visual = ResolveHudState(snap);
-			string conn = snap.TcpConnected && !IsStatusStale() ? "CONNECTED" : "DISCONNECTED";
-			string depth = snap.TcpConnected ? snap.DepthEvents.ToString("N0", CultureInfo.InvariantCulture) : "—";
-			string trades = snap.TcpConnected ? snap.TradeEvents.ToString("N0", CultureInfo.InvariantCulture) : "—";
-			string integrity = string.IsNullOrEmpty(snap.Integrity) ? "—" : snap.Integrity;
+			string mode = ModeLabel(snap, visual);
+			string depth = snap.TcpConnected && !IsStatusStale() ? snap.DepthEvents.ToString("N0", CultureInfo.InvariantCulture) : "—";
+			string trades = snap.TcpConnected && !IsStatusStale() ? snap.TradeEvents.ToString("N0", CultureInfo.InvariantCulture) : "—";
 			string model = string.IsNullOrEmpty(snap.ModelStatus) ? "no_model" : snap.ModelStatus;
 
-			string banner = visual == HudVisualState.TradeBuy ? "TRADE BUY"
-				: visual == HudVisualState.TradeSell ? "TRADE SELL"
-				: "L2Brain";
+			string line3 = string.Format(CultureInfo.InvariantCulture, "L2 {0} | Trd {1}", depth, trades);
+			string line4 = string.Format(CultureInfo.InvariantCulture, "Model {0}", model);
+			string line5 = inPosition
+				? string.Format(CultureInfo.InvariantCulture, "PnL {0:0.0}t", PositionPnlTicks())
+				: (activePrediction.Active
+					? string.Format(CultureInfo.InvariantCulture, "P(hit) {0:P0}", activePrediction.PTarget)
+					: string.Empty);
 
-			string text = string.Format(CultureInfo.InvariantCulture,
-				"{0}\nConn: {1}\nL2 events: {2}\nTrades: {3}\nModel: {4}\nIntegrity: {5}",
-				banner, conn, depth, trades, model, integrity);
+			string text = string.Format(CultureInfo.InvariantCulture, "L2Brain\n{0}\n{1}\n{2}\n{3}",
+				mode, line3, line4, line5).TrimEnd();
 
 			Brush bg = BackgroundForState(visual);
-			var font = new SimpleFont("Segoe UI", 11);
-			Draw.TextFixed(this, "L2BrainHud", text, DashboardPosition, Brushes.White, font, bg, bg, 92);
+			var font = new SimpleFont("Segoe UI", 10);
+			Draw.TextFixed(this, "L2BrainHud", text, DashboardPosition, Brushes.White, font, bg, bg, 90);
+			UpdateWpfVisibility(visual);
+		}
+
+		private static string ModeLabel(ServerStatus snap, HudVisualState visual)
+		{
+			switch (visual)
+			{
+				case HudVisualState.TradeBuy: return "TRADE BUY";
+				case HudVisualState.TradeSell: return "TRADE SELL";
+				case HudVisualState.Position: return "IN POSITION";
+				case HudVisualState.Waiting: return "WAITING";
+				case HudVisualState.Recording: return "RECORDING";
+				default: return snap.DroppedEvents > 0 ? "ERROR" : "DISCONNECTED";
+			}
 		}
 
 		private static Brush BackgroundForState(HudVisualState state)
@@ -211,12 +268,13 @@ namespace NinjaTrader.NinjaScript.Indicators
 					return new SolidColorBrush(Color.FromRgb(22, 120, 52));
 				case HudVisualState.TradeSell:
 					return new SolidColorBrush(Color.FromRgb(160, 40, 40));
-				case HudVisualState.ModelWaiting:
+				case HudVisualState.Waiting:
 					return new SolidColorBrush(Color.FromRgb(90, 90, 96));
-				case HudVisualState.RecordingNoModel:
+				case HudVisualState.Recording:
 					return new SolidColorBrush(Color.FromRgb(28, 78, 128));
-				case HudVisualState.IntegrityFail:
-				case HudVisualState.Disconnected:
+				case HudVisualState.Position:
+					return new SolidColorBrush(Color.FromRgb(70, 70, 78));
+				case HudVisualState.Error:
 				default:
 					return new SolidColorBrush(Color.FromRgb(180, 95, 30));
 			}
@@ -224,17 +282,22 @@ namespace NinjaTrader.NinjaScript.Indicators
 
 		private HudVisualState ResolveHudState(ServerStatus snap)
 		{
-			if (!snap.TcpConnected || IsStatusStale())
-				return HudVisualState.Disconnected;
-			if (!snap.IntegrityOk)
-				return HudVisualState.IntegrityFail;
-			if (string.Equals(snap.SignalState, "buy", StringComparison.OrdinalIgnoreCase))
-				return HudVisualState.TradeBuy;
-			if (string.Equals(snap.SignalState, "sell", StringComparison.OrdinalIgnoreCase))
-				return HudVisualState.TradeSell;
-			if (!string.Equals(snap.ModelStatus, "no_model", StringComparison.OrdinalIgnoreCase))
-				return HudVisualState.ModelWaiting;
-			return HudVisualState.RecordingNoModel;
+			if (inPosition)
+				return HudVisualState.Position;
+			if (!snap.TcpConnected || IsStatusStale() || !snap.IntegrityOk || snap.DroppedEvents > 0)
+				return HudVisualState.Error;
+			if (string.Equals(snap.HudMode, "error", StringComparison.OrdinalIgnoreCase))
+				return HudVisualState.Error;
+			if (activePrediction.Active && aiSignalsEnabled)
+			{
+				if (string.Equals(activePrediction.Direction, "long", StringComparison.OrdinalIgnoreCase))
+					return HudVisualState.TradeBuy;
+				if (string.Equals(activePrediction.Direction, "short", StringComparison.OrdinalIgnoreCase))
+					return HudVisualState.TradeSell;
+			}
+			if (string.Equals(snap.HudMode, "waiting", StringComparison.OrdinalIgnoreCase))
+				return HudVisualState.Waiting;
+			return HudVisualState.Recording;
 		}
 
 		private bool IsStatusStale()
@@ -258,6 +321,8 @@ namespace NinjaTrader.NinjaScript.Indicators
 					Integrity = serverStatus.Integrity,
 					IntegrityOk = serverStatus.IntegrityOk,
 					SignalState = serverStatus.SignalState,
+					HudMode = serverStatus.HudMode,
+					DroppedEvents = serverStatus.DroppedEvents,
 				};
 			}
 		}
@@ -344,6 +409,12 @@ namespace NinjaTrader.NinjaScript.Indicators
 				return;
 			}
 
+			if (json.IndexOf("\"prediction\"", StringComparison.Ordinal) >= 0)
+			{
+				ApplyPredictionJson(json);
+				return;
+			}
+
 			if (!statusMsg)
 				return;
 
@@ -366,8 +437,288 @@ namespace NinjaTrader.NinjaScript.Indicators
 				string signal = JsonString(json, "signal_state");
 				if (!string.IsNullOrEmpty(signal))
 					serverStatus.SignalState = signal;
+				string hud = JsonString(json, "hud_mode");
+				if (!string.IsNullOrEmpty(hud))
+					serverStatus.HudMode = hud;
+				if (JsonTryULong(json, "dropped_events", out ulong drop))
+					serverStatus.DroppedEvents = (long)drop;
 			}
 			lastServerStatusUtc = DateTime.UtcNow;
+		}
+
+		private void ApplyPredictionJson(string json)
+		{
+			if (!aiSignalsEnabled)
+				return;
+			string oppId = JsonString(json, "opportunity_id");
+			if (string.IsNullOrEmpty(oppId))
+				return;
+			lock (statusLock)
+			{
+				activePrediction.Active = true;
+				activePrediction.OpportunityId = oppId;
+				activePrediction.Direction = JsonString(json, "direction") ?? "wait";
+				JsonTryDouble(json, "entry", out activePrediction.Entry);
+				JsonTryDouble(json, "stop", out activePrediction.Stop);
+				JsonTryDouble(json, "target", out activePrediction.Target);
+				JsonTryDouble(json, "p_target_before_stop", out activePrediction.PTarget);
+				JsonTryDouble(json, "p_fill", out activePrediction.PFill);
+				JsonTryLong(json, "expires_ts_ms", out activePrediction.ExpiresTsMs);
+			}
+			DrawPreviewLines();
+		}
+
+		private void DrawPreviewLines()
+		{
+			if (!activePrediction.Active)
+				return;
+			RemoveDrawObject("L2BrainEN");
+			RemoveDrawObject("L2BrainSL");
+			RemoveDrawObject("L2BrainTP");
+			Draw.HorizontalLine(this, "L2BrainEN", activePrediction.Entry, Brushes.White);
+			Draw.HorizontalLine(this, "L2BrainSL", activePrediction.Stop, Brushes.Red);
+			Draw.HorizontalLine(this, "L2BrainTP", activePrediction.Target, Brushes.LimeGreen);
+		}
+
+		private void ClearPreviewDrawings()
+		{
+			RemoveDrawObject("L2BrainEN");
+			RemoveDrawObject("L2BrainSL");
+			RemoveDrawObject("L2BrainTP");
+			activePrediction.Active = false;
+		}
+
+		private void ExpirePredictionIfNeeded()
+		{
+			if (!activePrediction.Active)
+				return;
+			long now = ToUnixMs(DateTime.UtcNow);
+			if (now >= activePrediction.ExpiresTsMs)
+				ClearPreviewDrawings();
+		}
+
+		private void SendGoodbye()
+		{
+			if (!handshakeComplete)
+				return;
+			try
+			{
+				WriteFrame("{\"type\":\"goodbye\",\"ts_local_ms\":" + ToUnixMs(DateTime.UtcNow) + "}");
+			}
+			catch { }
+		}
+
+		private void SendTradeFeedback(string action)
+		{
+			if (!activePrediction.Active && action != "missed")
+				return;
+			long seq = Interlocked.Increment(ref localSeq);
+			string json = string.Format(CultureInfo.InvariantCulture,
+				"{{\"type\":\"trade_feedback\",\"local_seq\":{0},\"action\":\"{1}\",\"opportunity_id\":\"{2}\",\"ts_local_ms\":{3}}}",
+				seq, Escape(action), Escape(activePrediction.OpportunityId), ToUnixMs(DateTime.UtcNow));
+			WriteFrame(json);
+		}
+
+		private void AttachChartHooks()
+		{
+			if (chartHooksAttached || ChartControl == null)
+				return;
+			chartHooksAttached = true;
+			ChartControl.Dispatcher.InvokeAsync(() =>
+			{
+				if (EnableHotkeys)
+					ChartControl.KeyDown += OnChartKeyDown;
+				BuildWpfHud();
+			});
+		}
+
+		private void DetachChartHooks()
+		{
+			if (!chartHooksAttached || ChartControl == null)
+				return;
+			ChartControl.Dispatcher.InvokeAsync(() =>
+			{
+				if (EnableHotkeys)
+					ChartControl.KeyDown -= OnChartKeyDown;
+				if (wpfHud != null && ChartControl.MainGrid != null)
+					ChartControl.MainGrid.Children.Remove(wpfHud);
+				wpfHud = null;
+			});
+			chartHooksAttached = false;
+		}
+
+		private void BuildWpfHud()
+		{
+			if (ChartControl?.MainGrid == null || wpfHud != null)
+				return;
+			wpfHud = new Grid
+			{
+				HorizontalAlignment = HorizontalAlignment.Right,
+				VerticalAlignment = VerticalAlignment.Top,
+				Margin = new Thickness(6, 110, 6, 0)
+			};
+			var panel = new StackPanel { Orientation = Orientation.Vertical, Width = 92 };
+			panel.Children.Add(MakeHudButton("ACCEPT", HandleAccept));
+			panel.Children.Add(MakeHudButton("SKIP", HandleSkip));
+			panel.Children.Add(MakeHudButton("EXIT", HandleExitPosition));
+			wpfHud.Children.Add(panel);
+			Panel.SetZIndex(wpfHud, 5000);
+			ChartControl.MainGrid.Children.Add(wpfHud);
+		}
+
+		private static Button MakeHudButton(string text, RoutedEventHandler handler)
+		{
+			var b = new Button
+			{
+				Content = text,
+				Height = 20,
+				Margin = new Thickness(0, 1, 0, 1),
+				FontSize = 9,
+				Padding = new Thickness(2, 0, 2, 0)
+			};
+			b.Click += handler;
+			return b;
+		}
+
+		private void UpdateWpfVisibility(HudVisualState state)
+		{
+			if (wpfHud == null || ChartControl == null)
+				return;
+			ChartControl.Dispatcher.InvokeAsync(() =>
+			{
+				if (wpfHud.Children.Count == 0)
+					return;
+				var panel = wpfHud.Children[0] as StackPanel;
+				if (panel == null || panel.Children.Count < 3)
+					return;
+				var accept = panel.Children[0] as Button;
+				var skip = panel.Children[1] as Button;
+				var exitB = panel.Children[2] as Button;
+				if (accept != null) accept.Visibility = activePrediction.Active && !inPosition ? Visibility.Visible : Visibility.Collapsed;
+				if (skip != null) skip.Visibility = activePrediction.Active && !inPosition ? Visibility.Visible : Visibility.Collapsed;
+				if (exitB != null) exitB.Visibility = inPosition ? Visibility.Visible : Visibility.Collapsed;
+			});
+		}
+
+		private void OnChartKeyDown(object sender, KeyEventArgs e)
+		{
+			if (!EnableHotkeys)
+				return;
+			if (e.Key == Key.F8) { HandleAccept(sender, e); e.Handled = true; }
+			else if (e.Key == Key.F9) { HandleSkip(sender, e); e.Handled = true; }
+			else if (e.Key == Key.F10) { aiSignalsEnabled = false; ClearPreviewDrawings(); e.Handled = true; }
+			else if (e.Key == Key.F11) { HandleExitPosition(sender, e); e.Handled = true; }
+		}
+
+		private void HandleAccept(object sender, RoutedEventArgs e)
+		{
+			if (!activePrediction.Active || inPosition)
+				return;
+			if (IsSignalStale())
+			{
+				SendTradeFeedback("missed");
+				ClearPreviewDrawings();
+				return;
+			}
+			SendTradeFeedback("accepted");
+			if (EnableSimExecution)
+				SubmitSimEntry();
+			ClearPreviewDrawings();
+		}
+
+		private void HandleSkip(object sender, RoutedEventArgs e)
+		{
+			if (!activePrediction.Active)
+				return;
+			SendTradeFeedback("rejected");
+			ClearPreviewDrawings();
+		}
+
+		private void HandleExitPosition(object sender, RoutedEventArgs e)
+		{
+			if (!inPosition || !EnableSimExecution)
+				return;
+			FlattenSimPosition();
+		}
+
+		private bool IsSignalStale() => ToUnixMs(DateTime.UtcNow) >= activePrediction.ExpiresTsMs;
+
+		private double PositionPnlTicks()
+		{
+			if (!inPosition || Instrument == null || positionQty == 0)
+				return 0;
+			double last = Close[0];
+			double diff = isLongPosition ? last - positionAvgPrice : positionAvgPrice - last;
+			return diff / Instrument.MasterInstrument.TickSize;
+		}
+
+		private void SubmitSimEntry()
+		{
+			if (simAccount == null || Instrument == null)
+			{
+				Print("L2Brain: Sim101 account required for execution.");
+				return;
+			}
+			if (simAccount.Name != RequiredSimAccount)
+			{
+				Print("L2Brain: blocked — execution restricted to " + RequiredSimAccount);
+				return;
+			}
+			if (string.Equals(activePrediction.Direction, "long", StringComparison.OrdinalIgnoreCase))
+			{
+				var order = simAccount.CreateOrder(Instrument, OrderAction.Buy, OrderType.Limit, TimeInForce.Day,
+					1, activePrediction.Entry, 0, string.Empty, "L2BrainEntry", null);
+				simAccount.Submit(new[] { order });
+				inPosition = true;
+				isLongPosition = true;
+				positionAvgPrice = activePrediction.Entry;
+				positionQty = 1;
+			}
+			else if (string.Equals(activePrediction.Direction, "short", StringComparison.OrdinalIgnoreCase))
+			{
+				var order = simAccount.CreateOrder(Instrument, OrderAction.SellShort, OrderType.Limit, TimeInForce.Day,
+					1, activePrediction.Entry, 0, string.Empty, "L2BrainEntry", null);
+				simAccount.Submit(new[] { order });
+				inPosition = true;
+				isLongPosition = false;
+				positionAvgPrice = activePrediction.Entry;
+				positionQty = 1;
+			}
+		}
+
+		private void FlattenSimPosition()
+		{
+			if (simAccount == null || Instrument == null || !inPosition)
+				return;
+			OrderAction exit = isLongPosition ? OrderAction.Sell : OrderAction.BuyToCover;
+			var order = simAccount.CreateOrder(Instrument, exit, OrderType.Market, TimeInForce.Day,
+				positionQty, 0, 0, string.Empty, "L2BrainExit", null);
+			simAccount.Submit(new[] { order });
+			inPosition = false;
+			positionQty = 0;
+		}
+
+		private static bool JsonTryDouble(string json, string key, out double value)
+		{
+			value = 0;
+			string needle = "\"" + key + "\":";
+			int start = json.IndexOf(needle, StringComparison.Ordinal);
+			if (start < 0)
+				return false;
+			start += needle.Length;
+			int end = start;
+			while (end < json.Length && (char.IsDigit(json[end]) || json[end] == '.' || json[end] == '-'))
+				end++;
+			return double.TryParse(json.Substring(start, end - start), NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+		}
+
+		private static bool JsonTryLong(string json, string key, out long value)
+		{
+			value = 0;
+			if (!JsonTryULong(json, key, out ulong u))
+				return false;
+			value = (long)u;
+			return true;
 		}
 
 		private void EnsureConnected()
@@ -647,6 +998,18 @@ namespace NinjaTrader.NinjaScript.Indicators
 		[Range(3, 120)]
 		[Display(Name = "Status stale seconds", Order = 8, GroupName = "L2Brain HUD")]
 		public int StatusStaleSeconds { get; set; }
+
+		[NinjaScriptProperty]
+		[Display(Name = "Enable sim execution (default off)", Order = 9, GroupName = "L2Brain Execution")]
+		public bool EnableSimExecution { get; set; }
+
+		[NinjaScriptProperty]
+		[Display(Name = "Required sim account", Order = 10, GroupName = "L2Brain Execution")]
+		public string RequiredSimAccount { get; set; }
+
+		[NinjaScriptProperty]
+		[Display(Name = "Enable hotkeys F8-F11", Order = 11, GroupName = "L2Brain HUD")]
+		public bool EnableHotkeys { get; set; }
 		#endregion
 	}
 }

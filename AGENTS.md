@@ -7,7 +7,8 @@ You are contributing to **L2Brain**, a **local** AI trading copilot for **NinjaT
 - **Local only:** Python brain on the same machine as NT8. No cloud AI APIs, Netlify, Supabase, or OpenAI keys in this project.
 - **No secrets in git:** Raw market data, account info, and credentials live under `data/` (gitignored). Never commit Parquet from live sessions.
 - **No synthetic profitability claims:** Test fixtures may be synthetic; never present fixture backtests as proof of edge.
-- **Manual execution:** Do not auto-place live orders until explicitly scoped. Phase 1–4 has **no order execution**.
+- **Manual execution:** Sim101 only; `EnableSimExecution` defaults **false**. Never enable funded accounts.
+- **No fabricated signals:** `signal_state` and `prediction` messages only from validated promoted models.
 - **NT8 compile:** Do not claim NinjaScript compiles on Windows until verified there.
 
 ## Stack
@@ -16,7 +17,7 @@ You are contributing to **L2Brain**, a **local** AI trading copilot for **NinjaT
 |-----------|--------|
 | NT8 | C# NinjaScript indicator/strategy |
 | Brain | Python 3.11+ |
-| ML (later) | LightGBM |
+| ML | LightGBM (`pip install -e "python/.[ml]"`) |
 | Storage | Parquet (PyArrow) |
 | Research (later) | DuckDB |
 | Wire | TCP, length-prefixed JSON, protocol version in `python/l2brain/protocol/` |

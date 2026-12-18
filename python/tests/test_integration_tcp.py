@@ -7,7 +7,7 @@ import pytest
 
 from l2brain.config import Settings
 from l2brain.protocol.codec import encode_message
-from l2brain.server.tcp_server import ClientSession, RecordingContext, ingest_worker
+from l2brain.server.tcp_server import ClientSession, ServerRuntime, ingest_worker
 from l2brain.state import ServiceState
 
 
@@ -30,12 +30,11 @@ async def test_tcp_ingest_fixture(tmp_path: Path, fixture_messages: list):
         parquet_flush_seconds=0.1,
     )
     state = ServiceState()
-    recording = RecordingContext()
-    q: asyncio.Queue = asyncio.Queue(maxsize=10_000)
-    worker = asyncio.create_task(ingest_worker(state, q, recording))
+    runtime = ServerRuntime(ingest_queue=asyncio.Queue(maxsize=10_000))
+    worker = asyncio.create_task(ingest_worker(state, runtime))
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        session = ClientSession(settings, state, recording, q)
+        session = ClientSession(settings, state, runtime)
         await session.handle(reader, writer)
 
     server = await asyncio.start_server(handler, "127.0.0.1", 0)
@@ -47,8 +46,8 @@ async def test_tcp_ingest_fixture(tmp_path: Path, fixture_messages: list):
             writer.write(encode_message(msg))
             await writer.drain()
         await asyncio.sleep(0.5)
-        if recording.parquet:
-            recording.parquet.close()
+        if runtime.recording.parquet:
+            runtime.recording.parquet.close()
         writer.close()
         await writer.wait_closed()
 
