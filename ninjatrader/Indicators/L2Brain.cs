@@ -6,6 +6,7 @@ using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
 using System.Globalization;
 using System.Net.Sockets;
+using System.IO;
 using System.Text;
 using System.Threading;
 using System.Windows;
@@ -44,7 +45,8 @@ namespace NinjaTrader.NinjaScript.Indicators
 		private const int MaxQueueSize = 50000;
 		private const int SendBatchSize = 256;
 
-		private long localSeq;
+		private long marketSeq;
+		private readonly object marketOrderLock = new object();
 		private string sessionId = string.Empty;
 		private ConcurrentQueue<byte[]> outboundQueue;
 		private Thread senderThread;
@@ -75,6 +77,10 @@ namespace NinjaTrader.NinjaScript.Indicators
 			public long TradeEvents;
 			public long DepthCommitted;
 			public long TradeCommitted;
+			public long DepthPending;
+			public long TradePending;
+			public long DroppedServer;
+			public long DroppedClient;
 			public string UiState = "DISCONNECTED";
 			public string ModelStatus = "no_model";
 			public string Integrity = "idle";
@@ -173,22 +179,24 @@ namespace NinjaTrader.NinjaScript.Indicators
 		protected override void OnMarketDepth(MarketDepthEventArgs marketDepthUpdate)
 		{
 			UpdateBboFromDepth(marketDepthUpdate);
-			long seq = Interlocked.Increment(ref localSeq);
 			long tsLocal = ToUnixMs(DateTime.UtcNow);
 			long tsExchange = marketDepthUpdate.Time.Ticks > 0
 				? ToUnixMs(marketDepthUpdate.Time.ToUniversalTime())
 				: tsLocal;
 
-			CheckTimeGap(tsExchange);
-
-			string side = marketDepthUpdate.MarketDataType == MarketDataType.Ask ? "Ask" : "Bid";
-			string op = OperationToString(marketDepthUpdate.Operation);
-			string json = string.Format(CultureInfo.InvariantCulture,
-				"{{\"type\":\"depth_event\",\"local_seq\":{0},\"instrument\":\"{1}\",\"ts_exchange_ms\":{2},\"ts_local_ms\":{3},\"side\":\"{4}\",\"operation\":\"{5}\",\"position\":{6},\"price\":{7},\"volume\":{8},\"market_data_type\":\"{9}\",\"best_bid\":{10},\"best_ask\":{11}}}",
-				seq, Escape(Instrument.FullName), tsExchange, tsLocal, side, op,
-				marketDepthUpdate.Position, marketDepthUpdate.Price, (long)marketDepthUpdate.Volume,
-				marketDepthUpdate.MarketDataType, lastBestBid, lastBestAsk);
-			EnqueueJson(json);
+			lock (marketOrderLock)
+			{
+				CheckTimeGapLocked(tsExchange);
+				long seq = ++marketSeq;
+				string side = marketDepthUpdate.MarketDataType == MarketDataType.Ask ? "Ask" : "Bid";
+				string op = OperationToString(marketDepthUpdate.Operation);
+				string json = string.Format(CultureInfo.InvariantCulture,
+					"{{\"type\":\"depth_event\",\"local_seq\":{0},\"instrument\":\"{1}\",\"ts_exchange_ms\":{2},\"ts_local_ms\":{3},\"side\":\"{4}\",\"operation\":\"{5}\",\"position\":{6},\"price\":{7},\"volume\":{8},\"market_data_type\":\"{9}\",\"best_bid\":{10},\"best_ask\":{11}}}",
+					seq, Escape(Instrument.FullName), tsExchange, tsLocal, side, op,
+					marketDepthUpdate.Position, marketDepthUpdate.Price, (long)marketDepthUpdate.Volume,
+					marketDepthUpdate.MarketDataType, lastBestBid, lastBestAsk);
+				EnqueueJson(json);
+			}
 		}
 
 		protected override void OnMarketData(MarketDataEventArgs marketDataUpdate)
@@ -203,20 +211,22 @@ namespace NinjaTrader.NinjaScript.Indicators
 				&& marketDataUpdate.MarketDataType != MarketDataType.Bid)
 				return;
 
-			long seq = Interlocked.Increment(ref localSeq);
 			long tsLocal = ToUnixMs(DateTime.UtcNow);
 			long tsExchange = marketDataUpdate.Time.Ticks > 0
 				? ToUnixMs(marketDataUpdate.Time.ToUniversalTime())
 				: tsLocal;
 
-			CheckTimeGap(tsExchange);
-
-			string json = string.Format(CultureInfo.InvariantCulture,
-				"{{\"type\":\"market_data\",\"local_seq\":{0},\"instrument\":\"{1}\",\"ts_exchange_ms\":{2},\"ts_local_ms\":{3},\"market_data_type\":\"{4}\",\"price\":{5},\"volume\":{6},\"best_bid\":{7},\"best_ask\":{8}}}",
-				seq, Escape(Instrument.FullName), tsExchange, tsLocal,
-				marketDataUpdate.MarketDataType, marketDataUpdate.Price, (long)marketDataUpdate.Volume,
-				lastBestBid, lastBestAsk);
-			EnqueueJson(json);
+			lock (marketOrderLock)
+			{
+				CheckTimeGapLocked(tsExchange);
+				long seq = ++marketSeq;
+				string json = string.Format(CultureInfo.InvariantCulture,
+					"{{\"type\":\"market_data\",\"local_seq\":{0},\"instrument\":\"{1}\",\"ts_exchange_ms\":{2},\"ts_local_ms\":{3},\"market_data_type\":\"{4}\",\"price\":{5},\"volume\":{6},\"best_bid\":{7},\"best_ask\":{8}}}",
+					seq, Escape(Instrument.FullName), tsExchange, tsLocal,
+					marketDataUpdate.MarketDataType, marketDataUpdate.Price, (long)marketDataUpdate.Volume,
+					lastBestBid, lastBestAsk);
+				EnqueueJson(json);
+			}
 		}
 
 		private void RenderDashboard()
@@ -228,11 +238,14 @@ namespace NinjaTrader.NinjaScript.Indicators
 				: snap.UiState;
 
 			string depth = snap.TcpConnected
-				? string.Format(CultureInfo.InvariantCulture, "{0:N0} ({1:N0})", snap.DepthEvents, snap.DepthCommitted)
+				? string.Format(CultureInfo.InvariantCulture, "{0:N0}|{1:N0}|p{2:N0}", snap.DepthEvents, snap.DepthCommitted, snap.DepthPending)
 				: "—";
 			string trades = snap.TcpConnected
-				? string.Format(CultureInfo.InvariantCulture, "{0:N0} ({1:N0})", snap.TradeEvents, snap.TradeCommitted)
+				? string.Format(CultureInfo.InvariantCulture, "{0:N0}|{1:N0}|p{2:N0}", snap.TradeEvents, snap.TradeCommitted, snap.TradePending)
 				: "—";
+			string drop = snap.TcpConnected && (snap.DroppedServer > 0 || snap.DroppedClient > 0)
+				? string.Format(CultureInfo.InvariantCulture, "drop srv{0} cli{1}", snap.DroppedServer, snap.DroppedClient)
+				: string.Empty;
 
 			string prob = (visual == HudVisualState.TradeBuy || visual == HudVisualState.TradeSell)
 				? string.Format(CultureInfo.InvariantCulture, "P(fill) {0:P0}  P(TP) {1:P0}", snap.PFill, snap.PTarget)
@@ -243,10 +256,11 @@ namespace NinjaTrader.NinjaScript.Indicators
 				: string.Empty;
 
 			string text = string.Format(CultureInfo.InvariantCulture,
-				"L2Brain  {0}\nL2: {1}  Trd: {2}\n{3}\n{4}\n{5}",
+				"L2Brain {0}\nL2 rcv|cmt|pnd: {1}\nTrd rcv|cmt|pnd: {2}\n{3}\n{4}{5}\nF8 Acc F9 Skp F10 Off F11 Xit",
 				label, depth, trades,
 				string.IsNullOrEmpty(snap.ModelStatus) ? "no_model" : snap.ModelStatus,
-				prob, pos);
+				string.IsNullOrEmpty(drop) ? "" : drop + "\n",
+				string.IsNullOrEmpty(prob) ? (string.IsNullOrEmpty(pos) ? "" : pos) : prob + "\n" + pos);
 
 			Brush bg = BackgroundForState(visual);
 			var font = new SimpleFont("Segoe UI", 9);
@@ -307,6 +321,10 @@ namespace NinjaTrader.NinjaScript.Indicators
 					TradeEvents = serverStatus.TradeEvents,
 					DepthCommitted = serverStatus.DepthCommitted,
 					TradeCommitted = serverStatus.TradeCommitted,
+					DepthPending = serverStatus.DepthPending,
+					TradePending = serverStatus.TradePending,
+					DroppedServer = serverStatus.DroppedServer,
+					DroppedClient = serverStatus.DroppedClient,
 					UiState = serverStatus.UiState,
 					ModelStatus = serverStatus.ModelStatus,
 					Integrity = serverStatus.Integrity,
@@ -354,13 +372,26 @@ namespace NinjaTrader.NinjaScript.Indicators
 					else
 						Thread.Sleep(50);
 				}
+				catch (SocketException ex)
+				{
+					Print("L2Brain socket: " + ex.Message);
+					DisconnectBrain(gracefulFlush: true);
+					Thread.Sleep(ReconnectSeconds * 1000);
+				}
+				catch (IOException ex)
+				{
+					Print("L2Brain IO: " + ex.Message);
+					DisconnectBrain(gracefulFlush: true);
+					Thread.Sleep(ReconnectSeconds * 1000);
+				}
 				catch (Exception ex)
 				{
 					Print("L2Brain sender error: " + ex.Message);
-					DisconnectBrain();
+					DisconnectBrain(gracefulFlush: true);
 					Thread.Sleep(ReconnectSeconds * 1000);
 				}
 			}
+			FlushOutboundDrain();
 		}
 
 		private void MaybeSendHeartbeat()
@@ -368,11 +399,11 @@ namespace NinjaTrader.NinjaScript.Indicators
 			if ((DateTime.UtcNow - lastHeartbeatSentUtc).TotalSeconds < HeartbeatSeconds)
 				return;
 			lastHeartbeatSentUtc = DateTime.UtcNow;
-			long seq = Interlocked.Increment(ref localSeq);
 			long tsLocal = ToUnixMs(DateTime.UtcNow);
+			long cliDrop = Interlocked.Read(ref droppedEvents);
 			string json = string.Format(CultureInfo.InvariantCulture,
-				"{{\"type\":\"heartbeat\",\"local_seq\":{0},\"ts_local_ms\":{1}}}", seq, tsLocal);
-			WriteFrame(json);
+				"{{\"type\":\"heartbeat\",\"ts_local_ms\":{0},\"client_dropped_events\":{1}}}", tsLocal, cliDrop);
+			WriteFrameSafe(json);
 		}
 
 		private void PumpInbound()
@@ -417,6 +448,14 @@ namespace NinjaTrader.NinjaScript.Indicators
 					serverStatus.DepthCommitted = (long)dc;
 				if (JsonTryULong(json, "trade_events_committed", out ulong tc))
 					serverStatus.TradeCommitted = (long)tc;
+				if (JsonTryULong(json, "depth_events_pending", out ulong dp))
+					serverStatus.DepthPending = (long)dp;
+				if (JsonTryULong(json, "trade_events_pending", out ulong tp))
+					serverStatus.TradePending = (long)tp;
+				if (JsonTryULong(json, "dropped_events", out ulong ds))
+					serverStatus.DroppedServer = (long)ds;
+				if (JsonTryULong(json, "client_dropped_events", out ulong dc))
+					serverStatus.DroppedClient = (long)dc;
 				string ui = JsonString(json, "ui_state");
 				if (!string.IsNullOrEmpty(ui))
 					serverStatus.UiState = ui;
@@ -500,10 +539,13 @@ namespace NinjaTrader.NinjaScript.Indicators
 			rxAccumulator.Clear();
 
 			string contract = Instrument != null ? Instrument.MasterInstrument.Name : string.Empty;
+			long resumeSeq;
+			lock (marketOrderLock)
+				resumeSeq = marketSeq;
 			string hello = string.Format(CultureInfo.InvariantCulture,
-				"{{\"type\":\"hello\",\"protocol_version\":{0},\"client\":\"ninjatrader8\",\"session_id\":\"{1}\",\"instrument\":\"{2}\",\"contract\":\"{3}\"}}",
-				ProtocolVersion, Escape(sessionId), Escape(Instrument != null ? Instrument.FullName : ""), Escape(contract));
-			WriteFrame(hello);
+				"{{\"type\":\"hello\",\"protocol_version\":{0},\"client\":\"ninjatrader8\",\"session_id\":\"{1}\",\"instrument\":\"{2}\",\"contract\":\"{3}\",\"last_market_seq\":{4}}}",
+				ProtocolVersion, Escape(sessionId), Escape(Instrument != null ? Instrument.FullName : ""), Escape(contract), resumeSeq);
+			WriteFrameSafe(hello);
 			DateTime deadline = DateTime.UtcNow.AddSeconds(5);
 			while (DateTime.UtcNow < deadline)
 			{
@@ -535,11 +577,22 @@ namespace NinjaTrader.NinjaScript.Indicators
 					return false;
 				if (!netStream.DataAvailable)
 					return false;
-				int n = netStream.Read(readBuffer, 0, readBuffer.Length);
-				if (n <= 0)
+				try
+				{
+					int n = netStream.Read(readBuffer, 0, readBuffer.Length);
+					if (n <= 0)
+						return false;
+					for (int i = 0; i < n; i++)
+						rxAccumulator.Add(readBuffer[i]);
+				}
+				catch (SocketException)
+				{
 					return false;
-				for (int i = 0; i < n; i++)
-					rxAccumulator.Add(readBuffer[i]);
+				}
+				catch (IOException)
+				{
+					return false;
+				}
 			}
 			if (rxAccumulator.Count < 4)
 				return false;
@@ -582,10 +635,41 @@ namespace NinjaTrader.NinjaScript.Indicators
 			}
 		}
 
-		private void DisconnectBrain()
+		private void WriteFrameSafe(string json)
 		{
+			try
+			{
+				WriteFrame(json);
+			}
+			catch (SocketException)
+			{
+				DisconnectBrain(gracefulFlush: false);
+			}
+			catch (IOException)
+			{
+				DisconnectBrain(gracefulFlush: false);
+			}
+		}
+
+		private void FlushOutboundDrain()
+		{
+			if (!handshakeComplete)
+				return;
+			while (outboundQueue.TryDequeue(out byte[] frame))
+			{
+				try { WriteFrameBytes(frame); }
+				catch (SocketException) { break; }
+				catch (IOException) { break; }
+			}
+		}
+
+		private void DisconnectBrain(bool gracefulFlush = false)
+		{
+			if (gracefulFlush)
+				FlushOutboundDrain();
 			lock (streamLock)
 			{
+				try { netStream?.Shutdown(SocketShutdown.Send); } catch { }
 				try { netStream?.Close(); } catch { }
 				try { tcpClient?.Close(); } catch { }
 				netStream = null;
@@ -673,12 +757,11 @@ namespace NinjaTrader.NinjaScript.Indicators
 		{
 			if (!handshakeComplete)
 				return;
-			long seq = Interlocked.Increment(ref localSeq);
 			string opp = L2BrainRuntime.ActiveOpportunityId ?? string.Empty;
 			string json = string.Format(CultureInfo.InvariantCulture,
-				"{{\"type\":\"user_action\",\"local_seq\":{0},\"action\":\"{1}\",\"opportunity_id\":\"{2}\",\"instrument\":\"{3}\"}}",
-				seq, Escape(action), Escape(opp), Escape(Instrument != null ? Instrument.FullName : ""));
-			WriteFrame(json);
+				"{{\"type\":\"user_action\",\"action\":\"{0}\",\"opportunity_id\":\"{1}\",\"instrument\":\"{2}\"}}",
+				Escape(action), Escape(opp), Escape(Instrument != null ? Instrument.FullName : ""));
+			WriteFrameSafe(json);
 		}
 
 		private void UpdatePreviewLines()
@@ -735,14 +818,13 @@ namespace NinjaTrader.NinjaScript.Indicators
 
 		private string BuildConnectionEvent(string status)
 		{
-			long seq = Interlocked.Increment(ref localSeq);
 			long tsLocal = ToUnixMs(DateTime.UtcNow);
 			return string.Format(CultureInfo.InvariantCulture,
-				"{{\"type\":\"connection_event\",\"local_seq\":{0},\"state\":\"{1}\",\"ts_local_ms\":{2}}}",
-				seq, Escape(status), tsLocal);
+				"{{\"type\":\"connection_event\",\"state\":\"{0}\",\"ts_local_ms\":{1}}}",
+				Escape(status), tsLocal);
 		}
 
-		private void CheckTimeGap(long tsExchangeMs)
+		private void CheckTimeGapLocked(long tsExchangeMs)
 		{
 			if (lastExchangeTicks == 0)
 			{
@@ -751,7 +833,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 			}
 			if (tsExchangeMs > lastExchangeTicks + 5000)
 			{
-				long seq = Interlocked.Increment(ref localSeq);
+				long seq = ++marketSeq;
 				string json = string.Format(CultureInfo.InvariantCulture,
 					"{{\"type\":\"gap_event\",\"local_seq\":{0},\"from_ms\":{1},\"to_ms\":{2}}}",
 					seq, lastExchangeTicks, tsExchangeMs);

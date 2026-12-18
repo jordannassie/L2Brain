@@ -22,7 +22,10 @@ async def test_heartbeat_ack(tmp_path: Path):
     )
     state = ServiceState()
     recording = RecordingContext()
+    recording.ingest_queue = None
+    recording.state = state
     q: asyncio.Queue = asyncio.Queue(maxsize=1000)
+    recording.ingest_queue = q
     worker = asyncio.create_task(ingest_worker(settings, state, q, recording))
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

@@ -23,7 +23,9 @@ Server → `hello_ack` (includes live `depth_events`, `trade_events`, `model_sta
 
 ## Event messages
 
-All post-handshake events SHOULD include monotonic `local_seq` per NT8 session.
+**Market events** (`depth_event`, `market_data`, `gap_event`) MUST include monotonic `local_seq` on the market stream only. Control messages (`heartbeat`, `connection_event`, `user_action`) MUST NOT carry `local_seq` (they must not advance market gap detection).
+
+`hello` may include `last_market_seq` on TCP reconnect so the server resumes gap tracking.
 
 - `depth_event` — L2 add/update/remove with `side`, `operation`, `position`, `price`, `volume`, BBO snapshot fields.
 - `market_data` — last/bid/ask prints.

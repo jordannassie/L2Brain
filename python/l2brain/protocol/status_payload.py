@@ -7,12 +7,12 @@ from l2brain.state import ServiceState
 
 
 def _ui_state(state: ServiceState) -> str:
-    if state.storage_error or (state.dropped_events > 0 and not state.connected):
+    if state.storage_error:
         return "ERROR"
     if not state.connected:
         return "DISCONNECTED"
     integrity = state.data_integrity
-    if integrity != "ok":
+    if integrity not in ("ok", "idle"):
         return "ERROR"
     if state.signal_state == "buy":
         return "TRADE_BUY"
@@ -34,12 +34,18 @@ def status_payload(state: ServiceState, *, message_type: str) -> dict[str, Any]:
         "trade_events": state.trade_events,
         "depth_events_committed": state.depth_events_committed,
         "trade_events_committed": state.trade_events_committed,
+        "depth_events_pending": state.depth_events_pending,
+        "trade_events_pending": state.trade_events_pending,
+        "ingest_queue_depth": state.ingest_queue_depth,
+        "parquet_buffer_depth": state.parquet_buffer_depth,
+        "parquet_buffer_trades": state.parquet_buffer_trades,
         "model_status": state.model_status,
         "integrity": integrity,
-        "integrity_ok": integrity == "ok",
+        "integrity_ok": integrity in ("ok", "idle"),
         "signal_state": state.signal_state,
         "ui_state": _ui_state(state),
         "dropped_events": state.dropped_events,
+        "client_dropped_events": state.client_dropped_events,
         "storage_error": state.storage_error,
     }
     if state.opportunity:

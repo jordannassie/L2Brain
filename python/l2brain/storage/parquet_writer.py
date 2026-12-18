@@ -194,6 +194,14 @@ class ParquetSessionWriter:
         if self._closed:
             raise ParquetIOError("session writer closed")
 
+    @property
+    def buffer_depth_rows(self) -> int:
+        return len(self._depth_rows)
+
+    @property
+    def buffer_trade_rows(self) -> int:
+        return len(self._trade_rows)
+
     def storage_bytes(self) -> int:
         total = 0
         for p in self.session_dir.rglob("*"):

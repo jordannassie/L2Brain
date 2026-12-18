@@ -32,8 +32,11 @@ async def test_tcp_ingest_fixture(tmp_path: Path, fixture_messages: list):
     )
     state = ServiceState()
     recording = RecordingContext()
+    recording.ingest_queue = None  # set below
+    recording.state = state
     recording.pipeline = MarketPipeline(tmp_path, state)
     q: asyncio.Queue = asyncio.Queue(maxsize=10_000)
+    recording.ingest_queue = q
     worker = asyncio.create_task(ingest_worker(settings, state, q, recording))
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

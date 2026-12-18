@@ -87,14 +87,15 @@ def validate_message(msg: dict[str, Any], *, supported_version: int) -> str | No
             return f"market_data missing fields: {sorted(missing)}"
         return None
 
-    if msg_type in (
-        MessageType.HEARTBEAT,
-        MessageType.CONNECTION_EVENT,
-        MessageType.GAP_EVENT,
-        MessageType.STATS_REQUEST,
-    ):
-        if "local_seq" not in msg and msg_type != MessageType.STATS_REQUEST:
+    if msg_type in (MessageType.HEARTBEAT, MessageType.CONNECTION_EVENT, MessageType.STATS_REQUEST):
+        return None
+
+    if msg_type == MessageType.GAP_EVENT:
+        if "local_seq" not in msg:
             return "missing local_seq"
+        return None
+
+    if msg_type == MessageType.USER_ACTION:
         return None
 
     if msg_type == MessageType.HELLO_ACK:
