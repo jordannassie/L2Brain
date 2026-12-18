@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import signal
 import sys
 
 from l2brain.config import Settings
@@ -22,20 +23,34 @@ def main(argv: list[str] | None = None) -> int:
     settings = Settings.load()
     state = ServiceState()
     display = None if args.no_ui else StatusDisplay(state)
+    stop = asyncio.Event()
 
     async def runner() -> None:
-        server_task = asyncio.create_task(run_server(settings, state))
+        loop = asyncio.get_running_loop()
+
+        def _request_stop() -> None:
+            stop.set()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, _request_stop)
+            except (NotImplementedError, RuntimeError):
+                pass
+
+        server_task = asyncio.create_task(run_server(settings, state, stop))
         if display:
             display.start()
         try:
-            while not server_task.done():
+            while not stop.is_set() and not server_task.done():
                 if display:
                     display.refresh()
                 await asyncio.sleep(0.25)
+            if not stop.is_set():
+                stop.set()
             await server_task
         except asyncio.CancelledError:
-            server_task.cancel()
-            raise
+            stop.set()
+            await server_task
         finally:
             if display:
                 display.stop()

@@ -16,6 +16,9 @@ class MessageType(StrEnum):
     ERROR = "error"
     STATS_REQUEST = "stats_request"
     STATS = "stats"
+    HEARTBEAT_ACK = "heartbeat_ack"
+    STATUS_PUSH = "status_push"
+    SESSION_END = "session_end"
 
 
 REQUIRED_HELLO = frozenset(

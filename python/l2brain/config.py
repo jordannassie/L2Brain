@@ -5,8 +5,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def _clean_env(value: str | None, default: str) -> str:
+    if not value:
+        return default
+    cleaned = value.strip().strip('"').strip("'").strip()
+    return cleaned or default
+
+
 def _data_dir() -> Path:
-    raw = os.environ.get("L2BRAIN_DATA_DIR")
+    raw = _clean_env(os.environ.get("L2BRAIN_DATA_DIR"), "")
     if raw:
         return Path(raw).expanduser().resolve()
     # Repo root data/ when running from python/, else cwd/data
@@ -29,9 +36,9 @@ class Settings:
 
     @staticmethod
     def load() -> Settings:
-        host = os.environ.get("L2BRAIN_HOST", "127.0.0.1")
-        port = int(os.environ.get("L2BRAIN_PORT", "7878"))
-        q = int(os.environ.get("L2BRAIN_QUEUE_MAX", "50000"))
+        host = _clean_env(os.environ.get("L2BRAIN_HOST"), "127.0.0.1")
+        port = int(_clean_env(os.environ.get("L2BRAIN_PORT"), "7878"))
+        q = int(_clean_env(os.environ.get("L2BRAIN_QUEUE_MAX"), "50000"))
         return Settings(
             host=host,
             port=port,

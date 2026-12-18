@@ -40,6 +40,7 @@ python -m l2brain.tools.feed_fixtures
    scripts\setup.bat
    scripts\start.bat
    ```
+   `start.bat` launches `scripts\run_l2brain.cmd` with quoted `L2BRAIN_HOST` / `L2BRAIN_PORT` (avoids Windows `gaierror 11001`).
    A console window opens with the live status panel (connection, event rates, storage, integrity, `no_model`).
 4. **Install the NinjaTrader indicator**
    - Copy `ninjatrader\Indicators\L2Brain.cs` to  

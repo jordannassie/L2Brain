@@ -1,0 +1,652 @@
+#region Using declarations
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
+using System.Globalization;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Windows.Media;
+using NinjaTrader.Cbi;
+using NinjaTrader.Data;
+using NinjaTrader.Gui.Tools;
+using NinjaTrader.NinjaScript;
+using NinjaTrader.NinjaScript.DrawingTools;
+using NinjaTrader.NinjaScript.Indicators;
+#endregion
+
+namespace NinjaTrader.NinjaScript.Indicators
+{
+	public class L2Brain : Indicator
+	{
+		private const int ProtocolVersion = 1;
+		private const int MaxQueueSize = 50000;
+		private const int SendBatchSize = 256;
+
+		private long localSeq;
+		private string sessionId = string.Empty;
+		private ConcurrentQueue<byte[]> outboundQueue;
+		private Thread senderThread;
+		private volatile bool senderRunning;
+		private TcpClient tcpClient;
+		private NetworkStream netStream;
+		private readonly object streamLock = new object();
+		private readonly object statusLock = new object();
+		private DateTime lastConnectAttempt = DateTime.MinValue;
+		private bool handshakeComplete;
+		private long droppedEvents;
+		private double lastBestBid;
+		private double lastBestAsk;
+		private long lastExchangeTicks;
+		private byte[] readBuffer = new byte[8192];
+		private readonly List<byte> rxAccumulator = new List<byte>();
+		private DateTime lastHeartbeatSentUtc = DateTime.MinValue;
+		private DateTime lastServerStatusUtc = DateTime.MinValue;
+		private DateTime lastDashRenderUtc = DateTime.MinValue;
+		private ServerStatus serverStatus = new ServerStatus();
+
+		private sealed class ServerStatus
+		{
+			public bool TcpConnected;
+			public bool ServiceConnected;
+			public long DepthEvents;
+			public long TradeEvents;
+			public string ModelStatus = "no_model";
+			public string Integrity = "idle";
+			public bool IntegrityOk;
+			public string SignalState = "none";
+		}
+
+		private enum HudVisualState
+		{
+			Disconnected,
+			IntegrityFail,
+			RecordingNoModel,
+			ModelWaiting,
+			TradeBuy,
+			TradeSell
+		}
+
+		protected override void OnStateChange()
+		{
+			if (State == State.SetDefaults)
+			{
+				Description = "L2Brain Level 2 recorder and status HUD (local TCP to Python).";
+				Name = "L2Brain";
+				Calculate = Calculate.OnEachTick;
+				IsOverlay = true;
+				DisplayInDataBox = false;
+				DrawOnPricePanel = true;
+
+				BrainHost = "127.0.0.1";
+				BrainPort = 7878;
+				ReconnectSeconds = 5;
+				EnableSender = true;
+				ShowDashboard = true;
+				DashboardPosition = TextPosition.TopRight;
+				HeartbeatSeconds = 2;
+				StatusStaleSeconds = 8;
+			}
+			else if (State == State.Configure)
+			{
+				sessionId = string.Format(CultureInfo.InvariantCulture, "nt8-{0:yyyyMMdd-HHmmss}-{1}",
+					DateTime.UtcNow, Guid.NewGuid().ToString("N").Substring(0, 8));
+				outboundQueue = new ConcurrentQueue<byte[]>();
+			}
+			else if (State == State.DataLoaded)
+			{
+				if (EnableSender)
+					StartSenderLoop();
+			}
+			else if (State == State.Terminated)
+			{
+				StopSenderLoop();
+				DisconnectBrain();
+				RemoveDrawObject("L2BrainHud");
+			}
+		}
+
+		protected override void OnBarUpdate()
+		{
+			if (!ShowDashboard)
+			{
+				RemoveDrawObject("L2BrainHud");
+				return;
+			}
+			if ((DateTime.UtcNow - lastDashRenderUtc).TotalMilliseconds < 300)
+				return;
+			lastDashRenderUtc = DateTime.UtcNow;
+			RenderDashboard();
+		}
+
+		protected override void OnConnectionStatusUpdate(ConnectionStatusEventArgs connectionStatusUpdate)
+		{
+			EnqueueJson(BuildConnectionEvent(connectionStatusUpdate.Status.ToString()));
+			if (connectionStatusUpdate.Status == ConnectionStatus.Disconnected)
+			{
+				handshakeComplete = false;
+				DisconnectBrain();
+			}
+		}
+
+		protected override void OnMarketDepth(MarketDepthEventArgs marketDepthUpdate)
+		{
+			UpdateBboFromDepth(marketDepthUpdate);
+			long seq = Interlocked.Increment(ref localSeq);
+			long tsLocal = ToUnixMs(DateTime.UtcNow);
+			long tsExchange = marketDepthUpdate.Time.Ticks > 0
+				? ToUnixMs(marketDepthUpdate.Time.ToUniversalTime())
+				: tsLocal;
+
+			CheckTimeGap(tsExchange);
+
+			string side = marketDepthUpdate.MarketDataType == MarketDataType.Ask ? "Ask" : "Bid";
+			string op = OperationToString(marketDepthUpdate.Operation);
+			string json = string.Format(CultureInfo.InvariantCulture,
+				"{{\"type\":\"depth_event\",\"local_seq\":{0},\"instrument\":\"{1}\",\"ts_exchange_ms\":{2},\"ts_local_ms\":{3},\"side\":\"{4}\",\"operation\":\"{5}\",\"position\":{6},\"price\":{7},\"volume\":{8},\"market_data_type\":\"{9}\",\"best_bid\":{10},\"best_ask\":{11}}}",
+				seq, Escape(Instrument.FullName), tsExchange, tsLocal, side, op,
+				marketDepthUpdate.Position, marketDepthUpdate.Price, (long)marketDepthUpdate.Volume,
+				marketDepthUpdate.MarketDataType, lastBestBid, lastBestAsk);
+			EnqueueJson(json);
+		}
+
+		protected override void OnMarketData(MarketDataEventArgs marketDataUpdate)
+		{
+			if (marketDataUpdate.MarketDataType == MarketDataType.Bid)
+				lastBestBid = marketDataUpdate.Price;
+			else if (marketDataUpdate.MarketDataType == MarketDataType.Ask)
+				lastBestAsk = marketDataUpdate.Price;
+
+			if (marketDataUpdate.MarketDataType != MarketDataType.Last
+				&& marketDataUpdate.MarketDataType != MarketDataType.Ask
+				&& marketDataUpdate.MarketDataType != MarketDataType.Bid)
+				return;
+
+			long seq = Interlocked.Increment(ref localSeq);
+			long tsLocal = ToUnixMs(DateTime.UtcNow);
+			long tsExchange = marketDataUpdate.Time.Ticks > 0
+				? ToUnixMs(marketDataUpdate.Time.ToUniversalTime())
+				: tsLocal;
+
+			CheckTimeGap(tsExchange);
+
+			string json = string.Format(CultureInfo.InvariantCulture,
+				"{{\"type\":\"market_data\",\"local_seq\":{0},\"instrument\":\"{1}\",\"ts_exchange_ms\":{2},\"ts_local_ms\":{3},\"market_data_type\":\"{4}\",\"price\":{5},\"volume\":{6},\"best_bid\":{7},\"best_ask\":{8}}}",
+				seq, Escape(Instrument.FullName), tsExchange, tsLocal,
+				marketDataUpdate.MarketDataType, marketDataUpdate.Price, (long)marketDataUpdate.Volume,
+				lastBestBid, lastBestAsk);
+			EnqueueJson(json);
+		}
+
+		private void RenderDashboard()
+		{
+			ServerStatus snap = GetStatusSnapshot();
+			HudVisualState visual = ResolveHudState(snap);
+			string conn = snap.TcpConnected && !IsStatusStale() ? "CONNECTED" : "DISCONNECTED";
+			string depth = snap.TcpConnected ? snap.DepthEvents.ToString("N0", CultureInfo.InvariantCulture) : "—";
+			string trades = snap.TcpConnected ? snap.TradeEvents.ToString("N0", CultureInfo.InvariantCulture) : "—";
+			string integrity = string.IsNullOrEmpty(snap.Integrity) ? "—" : snap.Integrity;
+			string model = string.IsNullOrEmpty(snap.ModelStatus) ? "no_model" : snap.ModelStatus;
+
+			string banner = visual == HudVisualState.TradeBuy ? "TRADE BUY"
+				: visual == HudVisualState.TradeSell ? "TRADE SELL"
+				: "L2Brain";
+
+			string text = string.Format(CultureInfo.InvariantCulture,
+				"{0}\nConn: {1}\nL2 events: {2}\nTrades: {3}\nModel: {4}\nIntegrity: {5}",
+				banner, conn, depth, trades, model, integrity);
+
+			Brush bg = BackgroundForState(visual);
+			var font = new SimpleFont("Segoe UI", 11);
+			Draw.TextFixed(this, "L2BrainHud", text, DashboardPosition, Brushes.White, font, bg, bg, 92);
+		}
+
+		private static Brush BackgroundForState(HudVisualState state)
+		{
+			switch (state)
+			{
+				case HudVisualState.TradeBuy:
+					return new SolidColorBrush(Color.FromRgb(22, 120, 52));
+				case HudVisualState.TradeSell:
+					return new SolidColorBrush(Color.FromRgb(160, 40, 40));
+				case HudVisualState.ModelWaiting:
+					return new SolidColorBrush(Color.FromRgb(90, 90, 96));
+				case HudVisualState.RecordingNoModel:
+					return new SolidColorBrush(Color.FromRgb(28, 78, 128));
+				case HudVisualState.IntegrityFail:
+				case HudVisualState.Disconnected:
+				default:
+					return new SolidColorBrush(Color.FromRgb(180, 95, 30));
+			}
+		}
+
+		private HudVisualState ResolveHudState(ServerStatus snap)
+		{
+			if (!snap.TcpConnected || IsStatusStale())
+				return HudVisualState.Disconnected;
+			if (!snap.IntegrityOk)
+				return HudVisualState.IntegrityFail;
+			if (string.Equals(snap.SignalState, "buy", StringComparison.OrdinalIgnoreCase))
+				return HudVisualState.TradeBuy;
+			if (string.Equals(snap.SignalState, "sell", StringComparison.OrdinalIgnoreCase))
+				return HudVisualState.TradeSell;
+			if (!string.Equals(snap.ModelStatus, "no_model", StringComparison.OrdinalIgnoreCase))
+				return HudVisualState.ModelWaiting;
+			return HudVisualState.RecordingNoModel;
+		}
+
+		private bool IsStatusStale()
+		{
+			if (lastServerStatusUtc == DateTime.MinValue)
+				return handshakeComplete;
+			return (DateTime.UtcNow - lastServerStatusUtc).TotalSeconds > StatusStaleSeconds;
+		}
+
+		private ServerStatus GetStatusSnapshot()
+		{
+			lock (statusLock)
+			{
+				return new ServerStatus
+				{
+					TcpConnected = serverStatus.TcpConnected,
+					ServiceConnected = serverStatus.ServiceConnected,
+					DepthEvents = serverStatus.DepthEvents,
+					TradeEvents = serverStatus.TradeEvents,
+					ModelStatus = serverStatus.ModelStatus,
+					Integrity = serverStatus.Integrity,
+					IntegrityOk = serverStatus.IntegrityOk,
+					SignalState = serverStatus.SignalState,
+				};
+			}
+		}
+
+		private void StartSenderLoop()
+		{
+			senderRunning = true;
+			senderThread = new Thread(SenderWorker) { IsBackground = true, Name = "L2Brain-Sender" };
+			senderThread.Start();
+		}
+
+		private void StopSenderLoop()
+		{
+			senderRunning = false;
+			if (senderThread != null && senderThread.IsAlive)
+				senderThread.Join(2000);
+		}
+
+		private void SenderWorker()
+		{
+			while (senderRunning)
+			{
+				try
+				{
+					EnsureConnected();
+					PumpInbound();
+					if (handshakeComplete)
+					{
+						MaybeSendHeartbeat();
+						FlushOutbound();
+					}
+					else
+						Thread.Sleep(50);
+				}
+				catch (Exception ex)
+				{
+					Print("L2Brain sender error: " + ex.Message);
+					DisconnectBrain();
+					Thread.Sleep(ReconnectSeconds * 1000);
+				}
+			}
+		}
+
+		private void MaybeSendHeartbeat()
+		{
+			if ((DateTime.UtcNow - lastHeartbeatSentUtc).TotalSeconds < HeartbeatSeconds)
+				return;
+			lastHeartbeatSentUtc = DateTime.UtcNow;
+			long seq = Interlocked.Increment(ref localSeq);
+			long tsLocal = ToUnixMs(DateTime.UtcNow);
+			string json = string.Format(CultureInfo.InvariantCulture,
+				"{{\"type\":\"heartbeat\",\"local_seq\":{0},\"ts_local_ms\":{1}}}", seq, tsLocal);
+			WriteFrame(json);
+		}
+
+		private void PumpInbound()
+		{
+			for (int i = 0; i < 32; i++)
+			{
+				if (!TryReadFrame(out string json))
+					break;
+				if (!string.IsNullOrEmpty(json))
+					ApplyServerJson(json);
+			}
+		}
+
+		private void ApplyServerJson(string json)
+		{
+			if (json.IndexOf("\"error\"", StringComparison.Ordinal) >= 0)
+				return;
+
+			bool statusMsg = json.IndexOf("\"heartbeat_ack\"", StringComparison.Ordinal) >= 0
+				|| json.IndexOf("\"status_push\"", StringComparison.Ordinal) >= 0
+				|| json.IndexOf("\"hello_ack\"", StringComparison.Ordinal) >= 0
+				|| json.IndexOf("\"stats\"", StringComparison.Ordinal) >= 0;
+
+			if (json.IndexOf("\"session_end\"", StringComparison.Ordinal) >= 0)
+			{
+				lock (statusLock)
+				{
+					serverStatus.TcpConnected = false;
+					serverStatus.ServiceConnected = false;
+				}
+				return;
+			}
+
+			if (!statusMsg)
+				return;
+
+			lock (statusLock)
+			{
+				serverStatus.TcpConnected = true;
+				serverStatus.ServiceConnected = JsonBool(json, "service_connected", true);
+				if (JsonTryULong(json, "depth_events", out ulong d))
+					serverStatus.DepthEvents = (long)d;
+				if (JsonTryULong(json, "trade_events", out ulong t))
+					serverStatus.TradeEvents = (long)t;
+				string model = JsonString(json, "model_status");
+				if (!string.IsNullOrEmpty(model))
+					serverStatus.ModelStatus = model;
+				string integrity = JsonString(json, "integrity");
+				if (!string.IsNullOrEmpty(integrity))
+					serverStatus.Integrity = integrity;
+				bool integrityDefault = serverStatus.Integrity == "ok" || serverStatus.Integrity == "idle";
+				serverStatus.IntegrityOk = JsonBool(json, "integrity_ok", integrityDefault);
+				string signal = JsonString(json, "signal_state");
+				if (!string.IsNullOrEmpty(signal))
+					serverStatus.SignalState = signal;
+			}
+			lastServerStatusUtc = DateTime.UtcNow;
+		}
+
+		private void EnsureConnected()
+		{
+			if (tcpClient != null && tcpClient.Connected && handshakeComplete)
+				return;
+
+			if ((DateTime.UtcNow - lastConnectAttempt).TotalSeconds < ReconnectSeconds)
+			{
+				Thread.Sleep(200);
+				return;
+			}
+			lastConnectAttempt = DateTime.UtcNow;
+			DisconnectBrain();
+
+			var client = new TcpClient();
+			client.Connect(BrainHost, BrainPort);
+			tcpClient = client;
+			netStream = client.GetStream();
+			handshakeComplete = false;
+			rxAccumulator.Clear();
+
+			string contract = Instrument != null ? Instrument.MasterInstrument.Name : string.Empty;
+			string hello = string.Format(CultureInfo.InvariantCulture,
+				"{{\"type\":\"hello\",\"protocol_version\":{0},\"client\":\"ninjatrader8\",\"session_id\":\"{1}\",\"instrument\":\"{2}\",\"contract\":\"{3}\"}}",
+				ProtocolVersion, Escape(sessionId), Escape(Instrument != null ? Instrument.FullName : ""), Escape(contract));
+			WriteFrame(hello);
+			DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+			while (DateTime.UtcNow < deadline)
+			{
+				if (TryReadFrame(out string json))
+				{
+					if (json != null && json.Contains("\"hello_ack\""))
+					{
+						handshakeComplete = true;
+						ApplyServerJson(json);
+						lastServerStatusUtc = DateTime.UtcNow;
+						lock (statusLock)
+							serverStatus.TcpConnected = true;
+						return;
+					}
+					if (json != null && json.Contains("\"error\""))
+						throw new Exception("L2Brain hello rejected: " + json);
+				}
+				Thread.Sleep(50);
+			}
+			throw new Exception("L2Brain hello_ack timeout");
+		}
+
+		private bool TryReadFrame(out string json)
+		{
+			json = null;
+			lock (streamLock)
+			{
+				if (netStream == null)
+					return false;
+				if (!netStream.DataAvailable)
+					return false;
+				int n = netStream.Read(readBuffer, 0, readBuffer.Length);
+				if (n <= 0)
+					return false;
+				for (int i = 0; i < n; i++)
+					rxAccumulator.Add(readBuffer[i]);
+			}
+			if (rxAccumulator.Count < 4)
+				return false;
+			int len = (rxAccumulator[0] << 24) | (rxAccumulator[1] << 16) | (rxAccumulator[2] << 8) | rxAccumulator[3];
+			if (len <= 0 || len > 8 * 1024 * 1024)
+				throw new Exception("Invalid frame length from brain");
+			if (rxAccumulator.Count < 4 + len)
+				return false;
+			byte[] body = rxAccumulator.GetRange(4, len).ToArray();
+			rxAccumulator.RemoveRange(0, 4 + len);
+			json = Encoding.UTF8.GetString(body);
+			return true;
+		}
+
+		private void FlushOutbound()
+		{
+			int sent = 0;
+			while (sent < SendBatchSize && outboundQueue.TryDequeue(out byte[] frame))
+			{
+				WriteFrameBytes(frame);
+				sent++;
+			}
+			if (sent == 0)
+				Thread.Sleep(10);
+		}
+
+		private void WriteFrame(string json)
+		{
+			WriteFrameBytes(EncodeFrame(json));
+		}
+
+		private void WriteFrameBytes(byte[] frame)
+		{
+			lock (streamLock)
+			{
+				if (netStream == null)
+					return;
+				netStream.Write(frame, 0, frame.Length);
+				netStream.Flush();
+			}
+		}
+
+		private void DisconnectBrain()
+		{
+			lock (streamLock)
+			{
+				try { netStream?.Close(); } catch { }
+				try { tcpClient?.Close(); } catch { }
+				netStream = null;
+				tcpClient = null;
+			}
+			handshakeComplete = false;
+			lock (statusLock)
+			{
+				serverStatus.TcpConnected = false;
+				serverStatus.ServiceConnected = false;
+			}
+		}
+
+		private void EnqueueJson(string json)
+		{
+			if (!EnableSender)
+				return;
+			if (outboundQueue.Count >= MaxQueueSize)
+			{
+				Interlocked.Increment(ref droppedEvents);
+				return;
+			}
+			outboundQueue.Enqueue(EncodeFrame(json));
+		}
+
+		private static byte[] EncodeFrame(string json)
+		{
+			byte[] body = Encoding.UTF8.GetBytes(json);
+			int len = body.Length;
+			var frame = new byte[4 + body.Length];
+			frame[0] = (byte)((len >> 24) & 0xff);
+			frame[1] = (byte)((len >> 16) & 0xff);
+			frame[2] = (byte)((len >> 8) & 0xff);
+			frame[3] = (byte)(len & 0xff);
+			Buffer.BlockCopy(body, 0, frame, 4, body.Length);
+			return frame;
+		}
+
+		private string BuildConnectionEvent(string status)
+		{
+			long seq = Interlocked.Increment(ref localSeq);
+			long tsLocal = ToUnixMs(DateTime.UtcNow);
+			return string.Format(CultureInfo.InvariantCulture,
+				"{{\"type\":\"connection_event\",\"local_seq\":{0},\"state\":\"{1}\",\"ts_local_ms\":{2}}}",
+				seq, Escape(status), tsLocal);
+		}
+
+		private void CheckTimeGap(long tsExchangeMs)
+		{
+			if (lastExchangeTicks == 0)
+			{
+				lastExchangeTicks = tsExchangeMs;
+				return;
+			}
+			if (tsExchangeMs > lastExchangeTicks + 5000)
+			{
+				long seq = Interlocked.Increment(ref localSeq);
+				string json = string.Format(CultureInfo.InvariantCulture,
+					"{{\"type\":\"gap_event\",\"local_seq\":{0},\"from_ms\":{1},\"to_ms\":{2}}}",
+					seq, lastExchangeTicks, tsExchangeMs);
+				EnqueueJson(json);
+			}
+			lastExchangeTicks = tsExchangeMs;
+		}
+
+		private void UpdateBboFromDepth(MarketDepthEventArgs e)
+		{
+			if (e.Position != 0)
+				return;
+			if (e.MarketDataType == MarketDataType.Bid && e.Operation != Operation.Remove)
+				lastBestBid = e.Price;
+			if (e.MarketDataType == MarketDataType.Ask && e.Operation != Operation.Remove)
+				lastBestAsk = e.Price;
+		}
+
+		private static string OperationToString(Operation op)
+		{
+			switch (op)
+			{
+				case Operation.Add: return "Add";
+				case Operation.Update: return "Update";
+				case Operation.Remove: return "Remove";
+				default: return op.ToString();
+			}
+		}
+
+		private static long ToUnixMs(DateTime utc) =>
+			(long)(utc - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+
+		private static string Escape(string s)
+		{
+			if (string.IsNullOrEmpty(s))
+				return string.Empty;
+			return s.Replace("\\", "\\\\").Replace("\"", "\\\"");
+		}
+
+		private static string JsonString(string json, string key)
+		{
+			string q = "\"" + key + "\":\"";
+			int start = json.IndexOf(q, StringComparison.Ordinal);
+			if (start < 0)
+				return null;
+			start += q.Length;
+			int end = json.IndexOf('"', start);
+			if (end < 0)
+				return null;
+			return json.Substring(start, end - start);
+		}
+
+		private static bool JsonBool(string json, string key, bool fallback)
+		{
+			string t = "\"" + key + "\":true";
+			if (json.IndexOf(t, StringComparison.Ordinal) >= 0)
+				return true;
+			string f = "\"" + key + "\":false";
+			if (json.IndexOf(f, StringComparison.Ordinal) >= 0)
+				return false;
+			return fallback;
+		}
+
+		private static bool JsonTryULong(string json, string key, out ulong value)
+		{
+			value = 0;
+			string needle = "\"" + key + "\":";
+			int start = json.IndexOf(needle, StringComparison.Ordinal);
+			if (start < 0)
+				return false;
+			start += needle.Length;
+			int end = start;
+			while (end < json.Length && (char.IsDigit(json[end]) || json[end] == '.'))
+				end++;
+			return ulong.TryParse(json.Substring(start, end - start), NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+		}
+
+		#region Properties
+		[NinjaScriptProperty]
+		[Display(Name = "Brain host", Order = 1, GroupName = "L2Brain")]
+		public string BrainHost { get; set; }
+
+		[NinjaScriptProperty]
+		[Range(1, 65535)]
+		[Display(Name = "Brain port", Order = 2, GroupName = "L2Brain")]
+		public int BrainPort { get; set; }
+
+		[NinjaScriptProperty]
+		[Range(1, 120)]
+		[Display(Name = "Reconnect seconds", Order = 3, GroupName = "L2Brain")]
+		public int ReconnectSeconds { get; set; }
+
+		[NinjaScriptProperty]
+		[Display(Name = "Enable sender", Order = 4, GroupName = "L2Brain")]
+		public bool EnableSender { get; set; }
+
+		[NinjaScriptProperty]
+		[Display(Name = "Show dashboard", Order = 5, GroupName = "L2Brain HUD")]
+		public bool ShowDashboard { get; set; }
+
+		[NinjaScriptProperty]
+		[Display(Name = "Dashboard position", Order = 6, GroupName = "L2Brain HUD")]
+		public TextPosition DashboardPosition { get; set; }
+
+		[NinjaScriptProperty]
+		[Range(1, 60)]
+		[Display(Name = "Heartbeat seconds", Order = 7, GroupName = "L2Brain")]
+		public int HeartbeatSeconds { get; set; }
+
+		[NinjaScriptProperty]
+		[Range(3, 120)]
+		[Display(Name = "Status stale seconds", Order = 8, GroupName = "L2Brain HUD")]
+		public int StatusStaleSeconds { get; set; }
+		#endregion
+	}
+}

@@ -19,7 +19,7 @@ Client → `hello`:
 }
 ```
 
-Server → `hello_ack` or `error`.
+Server → `hello_ack` (includes live `depth_events`, `trade_events`, `model_status`, `integrity`, `integrity_ok`, `signal_state`) or `error`.
 
 ## Event messages
 
@@ -29,8 +29,15 @@ All post-handshake events SHOULD include monotonic `local_seq` per NT8 session.
 - `market_data` — last/bid/ask prints.
 - `connection_event` — NT8 connection status changes.
 - `gap_event` — client-detected time or sequence gap.
-- `heartbeat` — optional keepalive.
-- `stats_request` / `stats` — optional diagnostics.
+- `heartbeat` — client keepalive; server replies with `heartbeat_ack` (same status fields as below).
+- `status_push` — server-initiated status every ~2s while connected.
+- `stats_request` / `stats` — on-demand diagnostics (same status fields).
+- `session_end` — server sent on disconnect after Parquet flush.
+
+Status fields (never include fabricated probabilities):
+
+- `service_connected`, `depth_events`, `trade_events`, `model_status`, `integrity`, `integrity_ok`
+- `signal_state`: `none` | `buy` | `sell` (only when a validated prediction exists; default `none`)
 
 ## Versioning
 

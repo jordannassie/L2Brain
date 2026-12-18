@@ -22,6 +22,7 @@ class ServiceState:
     recording_started_monotonic: float | None = None
     storage_bytes: int = 0
     model_status: str = "no_model"
+    signal_state: str = "none"
     last_integrity_note: str = "ok"
     _eps_window_start: float = field(default_factory=time.monotonic)
     _eps_window_count: int = 0
