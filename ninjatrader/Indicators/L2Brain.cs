@@ -49,6 +49,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 		private long serverLastAcceptedMarketSeq;
 		private long serverLastDurableMarketSeq;
 		private bool serverRecorderOnly;
+		private readonly object producerSeqLock = new object();
 		private string sessionId = string.Empty;
 		/// <summary>NT8 producer threads only enqueue here — never block on TCP or unacked list.</summary>
 		private ConcurrentQueue<PendingMarketItem> producerMarketQueue;
@@ -210,15 +211,18 @@ namespace NinjaTrader.NinjaScript.Indicators
 				? ToUnixMs(marketDepthUpdate.Time.ToUniversalTime())
 				: tsLocal;
 
-			long seq = Interlocked.Increment(ref marketSeq);
-			string side = marketDepthUpdate.MarketDataType == MarketDataType.Ask ? "Ask" : "Bid";
-			string op = OperationToString(marketDepthUpdate.Operation);
-			string json = string.Format(CultureInfo.InvariantCulture,
-				"{{\"type\":\"depth_event\",\"local_seq\":{0},\"instrument\":\"{1}\",\"ts_exchange_ms\":{2},\"ts_local_ms\":{3},\"side\":\"{4}\",\"operation\":\"{5}\",\"position\":{6},\"price\":{7},\"volume\":{8},\"market_data_type\":\"{9}\",\"best_bid\":{10},\"best_ask\":{11}}}",
-				seq, Escape(Instrument.FullName), tsExchange, tsLocal, side, op,
-				marketDepthUpdate.Position, marketDepthUpdate.Price, (long)marketDepthUpdate.Volume,
-				marketDepthUpdate.MarketDataType, lastBestBid, lastBestAsk);
-			TryEnqueueProducerMarket(json, seq);
+			lock (producerSeqLock)
+			{
+				long seq = ++marketSeq;
+				string side = marketDepthUpdate.MarketDataType == MarketDataType.Ask ? "Ask" : "Bid";
+				string op = OperationToString(marketDepthUpdate.Operation);
+				string json = string.Format(CultureInfo.InvariantCulture,
+					"{{\"type\":\"depth_event\",\"local_seq\":{0},\"instrument\":\"{1}\",\"ts_exchange_ms\":{2},\"ts_local_ms\":{3},\"side\":\"{4}\",\"operation\":\"{5}\",\"position\":{6},\"price\":{7},\"volume\":{8},\"market_data_type\":\"{9}\",\"best_bid\":{10},\"best_ask\":{11}}}",
+					seq, Escape(Instrument.FullName), tsExchange, tsLocal, side, op,
+					marketDepthUpdate.Position, marketDepthUpdate.Price, (long)marketDepthUpdate.Volume,
+					marketDepthUpdate.MarketDataType, lastBestBid, lastBestAsk);
+				TryEnqueueProducerMarketCore(json, seq);
+			}
 		}
 
 		protected override void OnMarketData(MarketDataEventArgs marketDataUpdate)
@@ -238,13 +242,16 @@ namespace NinjaTrader.NinjaScript.Indicators
 				? ToUnixMs(marketDataUpdate.Time.ToUniversalTime())
 				: tsLocal;
 
-			long seq = Interlocked.Increment(ref marketSeq);
-			string json = string.Format(CultureInfo.InvariantCulture,
-				"{{\"type\":\"market_data\",\"local_seq\":{0},\"instrument\":\"{1}\",\"ts_exchange_ms\":{2},\"ts_local_ms\":{3},\"market_data_type\":\"{4}\",\"price\":{5},\"volume\":{6},\"best_bid\":{7},\"best_ask\":{8}}}",
-				seq, Escape(Instrument.FullName), tsExchange, tsLocal,
-				marketDataUpdate.MarketDataType, marketDataUpdate.Price, (long)marketDataUpdate.Volume,
-				lastBestBid, lastBestAsk);
-			TryEnqueueProducerMarket(json, seq);
+			lock (producerSeqLock)
+			{
+				long seq = ++marketSeq;
+				string json = string.Format(CultureInfo.InvariantCulture,
+					"{{\"type\":\"market_data\",\"local_seq\":{0},\"instrument\":\"{1}\",\"ts_exchange_ms\":{2},\"ts_local_ms\":{3},\"market_data_type\":\"{4}\",\"price\":{5},\"volume\":{6},\"best_bid\":{7},\"best_ask\":{8}}}",
+					seq, Escape(Instrument.FullName), tsExchange, tsLocal,
+					marketDataUpdate.MarketDataType, marketDataUpdate.Price, (long)marketDataUpdate.Volume,
+					lastBestBid, lastBestAsk);
+				TryEnqueueProducerMarketCore(json, seq);
+			}
 		}
 
 		private void RenderDashboard()
@@ -301,15 +308,18 @@ namespace NinjaTrader.NinjaScript.Indicators
 			if (!string.IsNullOrEmpty(snap.StorageError))
 				lines.Add("stor " + snap.StorageError);
 
-			if (visual == HudVisualState.TradeBuy || visual == HudVisualState.TradeSell)
+			if (!serverRecorderOnly)
 			{
-				lines.Add(string.Format(CultureInfo.InvariantCulture, "P(fill) {0:P0}  P(TP) {1:P0}",
-					snap.PFill, snap.PTarget));
-			}
-			if (L2BrainRuntime.HasOpenPosition)
-			{
-				lines.Add(string.Format(CultureInfo.InvariantCulture, "Pos: {0}t  [Exit]",
-					L2BrainRuntime.PositionTicksPnl));
+				if (visual == HudVisualState.TradeBuy || visual == HudVisualState.TradeSell)
+				{
+					lines.Add(string.Format(CultureInfo.InvariantCulture, "P(fill) {0:P0}  P(TP) {1:P0}",
+						snap.PFill, snap.PTarget));
+				}
+				if (L2BrainRuntime.HasOpenPosition)
+				{
+					lines.Add(string.Format(CultureInfo.InvariantCulture, "Pos: {0}t  [Exit]",
+						L2BrainRuntime.PositionTicksPnl));
+				}
 			}
 
 			lines.Add("F8 Accept · F9 Skip · F10 Off · F11 Exit");
@@ -327,7 +337,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 				case HudVisualState.Waiting:
 					return new SolidColorBrush(Color.FromRgb(90, 90, 96));
 				case HudVisualState.Recording:
-					return new SolidColorBrush(Color.FromRgb(28, 78, 128));
+					return new SolidColorBrush(Color.FromRgb(90, 90, 96));
 				case HudVisualState.Error:
 				case HudVisualState.Disconnected:
 				default:
@@ -505,8 +515,8 @@ namespace NinjaTrader.NinjaScript.Indicators
 					serverStatus.DepthEvents = (long)d;
 				if (JsonTryULong(json, "trade_events", out ulong t))
 					serverStatus.TradeEvents = (long)t;
-				if (JsonTryULong(json, "depth_events_committed", out ulong dc))
-					serverStatus.DepthCommitted = (long)dc;
+				if (JsonTryULong(json, "depth_events_committed", out ulong depthCommitted))
+					serverStatus.DepthCommitted = (long)depthCommitted;
 				if (JsonTryULong(json, "trade_events_committed", out ulong tc))
 					serverStatus.TradeCommitted = (long)tc;
 				if (JsonTryULong(json, "depth_events_pending", out ulong dp))
@@ -515,8 +525,8 @@ namespace NinjaTrader.NinjaScript.Indicators
 					serverStatus.TradePending = (long)tp;
 				if (JsonTryULong(json, "dropped_events", out ulong ds))
 					serverStatus.DroppedServer = (long)ds;
-				if (JsonTryULong(json, "client_dropped_events", out ulong dc))
-					serverStatus.DroppedClient = (long)dc;
+				if (JsonTryULong(json, "client_dropped_events", out ulong clientDropped))
+					serverStatus.DroppedClient = (long)clientDropped;
 				string ui = JsonString(json, "ui_state");
 				if (!string.IsNullOrEmpty(ui))
 					serverStatus.UiState = ui;
@@ -752,11 +762,18 @@ namespace NinjaTrader.NinjaScript.Indicators
 			unackedSendIndex = 0;
 		}
 
+		private long senderLastEnqueuedSeq;
+
 		private void DrainProducerQueue()
 		{
 			while (producerMarketQueue.TryDequeue(out PendingMarketItem item))
 			{
 				Interlocked.Decrement(ref producerBacklog);
+				if (senderLastEnqueuedSeq != 0 && item.Seq != senderLastEnqueuedSeq + 1)
+					Print(string.Format(CultureInfo.InvariantCulture,
+						"L2Brain seq order warning: expected {0}, got {1}",
+						senderLastEnqueuedSeq + 1, item.Seq));
+				senderLastEnqueuedSeq = item.Seq;
 				TrackExchangeTsOnSender(item.Json);
 				unackedMarket.Add(new UnackedMarketFrame
 				{
@@ -788,7 +805,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 				senderLastExchangeTicks = tsExchange;
 		}
 
-		private bool TryEnqueueProducerMarket(string json, long seq)
+		private bool TryEnqueueProducerMarketCore(string json, long seq)
 		{
 			if (!EnableSender)
 				return false;
@@ -898,13 +915,15 @@ namespace NinjaTrader.NinjaScript.Indicators
 			hudAttached = true;
 			ChartControl.Dispatcher.InvokeAsync(() =>
 			{
+				var greyBtn = new SolidColorBrush(Color.FromRgb(72, 72, 78));
 				hudCanvas = new Canvas
 				{
 					Width = 130,
 					Height = 72,
 					HorizontalAlignment = HorizontalAlignment.Right,
 					VerticalAlignment = VerticalAlignment.Top,
-					Margin = new Thickness(0, 8, 8, 0),
+					Margin = new Thickness(0, 138, 8, 0),
+					Background = greyBtn,
 				};
 				var accept = MakeHudButton("ACCEPT", 0, () => SendUserAction("accept"));
 				var skip = MakeHudButton("SKIP", 24, () => SendUserAction("skip"));
@@ -912,10 +931,10 @@ namespace NinjaTrader.NinjaScript.Indicators
 				hudCanvas.Children.Add(accept);
 				hudCanvas.Children.Add(skip);
 				hudCanvas.Children.Add(exitBtn);
-				if (ChartControl.Parent is Panel panel)
+				if (ChartControl.Parent is System.Windows.Controls.Panel chartPanel)
 				{
-					panel.Children.Add(hudCanvas);
-					Panel.SetZIndex(hudCanvas, 1000);
+					chartPanel.Children.Add(hudCanvas);
+					System.Windows.Controls.Panel.SetZIndex(hudCanvas, 1000);
 				}
 				ChartControl.PreviewKeyDown += OnChartKeyDown;
 			});
@@ -928,8 +947,8 @@ namespace NinjaTrader.NinjaScript.Indicators
 			ChartControl.Dispatcher.InvokeAsync(() =>
 			{
 				ChartControl.PreviewKeyDown -= OnChartKeyDown;
-				if (hudCanvas != null && ChartControl.Parent is Panel panel)
-					panel.Children.Remove(hudCanvas);
+				if (hudCanvas != null && ChartControl.Parent is System.Windows.Controls.Panel chartPanel)
+					chartPanel.Children.Remove(hudCanvas);
 				hudCanvas = null;
 			});
 			hudAttached = false;
