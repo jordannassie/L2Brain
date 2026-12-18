@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "l2brain"
+version = "0.1.0"
+description = "L2Brain local AI service for NinjaTrader Level 2 recording"
+requires-python = ">=3.11"
+dependencies = [
+  "pyarrow>=14.0.0",
+  "duckdb>=0.10.0",
+  "rich>=13.7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=7.4.0",
+  "pytest-asyncio>=0.23.0",
+  "ruff>=0.6.0",
+]
+
+[project.scripts]
+l2brain = "l2brain.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["l2brain*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Market data and secrets — never commit
+data/
+*.parquet
+*.parquet.tmp
+secrets/
+.env
+.env.*
+*.credentials
+
+# NinjaTrader local / build artifacts
+bin/
+obj/
+*.user
+.vs/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+*.swp
+
+# Runtime
+logs/
+*.log
+.run/
+l2brain.pid
+
+# Netlify (not used; keep ignore if folder appears)
+.netlify/

@@ -1,0 +1,7 @@
+# Synthetic L2Brain protocol fixture for automated tests only — not trading evidence.
+{"type":"hello","protocol_version":1,"client":"fixture-feeder","session_id":"test-session-001","instrument":"NQ 03-26","contract":"NQ MAR26"}
+{"type":"depth_event","local_seq":1,"instrument":"NQ 03-26","ts_exchange_ms":1700000000000,"ts_local_ms":1700000000001,"side":"Bid","operation":"Add","position":0,"price":18500.25,"volume":12,"market_data_type":"Bid","best_bid":18500.25,"best_ask":18500.50}
+{"type":"depth_event","local_seq":2,"instrument":"NQ 03-26","ts_exchange_ms":1700000000100,"ts_local_ms":1700000000101,"side":"Ask","operation":"Add","position":0,"price":18500.50,"volume":8,"market_data_type":"Ask","best_bid":18500.25,"best_ask":18500.50}
+{"type":"market_data","local_seq":3,"instrument":"NQ 03-26","ts_exchange_ms":1700000000200,"ts_local_ms":1700000000201,"market_data_type":"Last","price":18500.50,"volume":2,"best_bid":18500.25,"best_ask":18500.50}
+{"type":"heartbeat","local_seq":4,"ts_local_ms":1700000000300}
+{"type":"connection_event","local_seq":5,"state":"connected","ts_local_ms":1700000000400}
