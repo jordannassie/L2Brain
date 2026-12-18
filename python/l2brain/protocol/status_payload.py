@@ -47,6 +47,7 @@ def status_payload(state: ServiceState, *, message_type: str) -> dict[str, Any]:
         "dropped_events": state.dropped_events,
         "client_dropped_events": state.client_dropped_events,
         "storage_error": state.storage_error,
+        "last_accepted_market_seq": state.seq.last_seq if state.seq.last_seq is not None else 0,
     }
     if state.opportunity:
         payload["opportunity"] = state.opportunity

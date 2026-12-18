@@ -46,6 +46,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 		private const int SendBatchSize = 256;
 
 		private long marketSeq;
+		private long serverLastAcceptedMarketSeq;
 		private readonly object marketOrderLock = new object();
 		private string sessionId = string.Empty;
 		private ConcurrentQueue<byte[]> outboundQueue;
@@ -94,6 +95,8 @@ namespace NinjaTrader.NinjaScript.Indicators
 			public double PFill;
 			public double PTarget;
 			public long ExpiresMs;
+			public long LastAcceptedMarketSeq;
+			public long IngestQueueDepth;
 		}
 
 		private enum HudVisualState
@@ -233,38 +236,69 @@ namespace NinjaTrader.NinjaScript.Indicators
 		{
 			ServerStatus snap = GetStatusSnapshot();
 			HudVisualState visual = ResolveHudState(snap);
+			string text = BuildMergedDashboardText(snap, visual);
+			Brush bg = BackgroundForState(visual);
+			var font = new SimpleFont("Consolas", 9);
+			Draw.TextFixed(this, "L2BrainHud", text, DashboardPosition, Brushes.White, font, bg, bg, 96);
+		}
+
+		private static string BuildMergedDashboardText(ServerStatus snap, HudVisualState visual)
+		{
 			string label = visual == HudVisualState.TradeBuy ? "TRADE BUY"
 				: visual == HudVisualState.TradeSell ? "TRADE SELL"
-				: snap.UiState;
+				: string.IsNullOrEmpty(snap.UiState) ? "DISCONNECTED" : snap.UiState;
 
-			string depth = snap.TcpConnected
-				? string.Format(CultureInfo.InvariantCulture, "{0:N0}|{1:N0}|p{2:N0}", snap.DepthEvents, snap.DepthCommitted, snap.DepthPending)
-				: "—";
-			string trades = snap.TcpConnected
-				? string.Format(CultureInfo.InvariantCulture, "{0:N0}|{1:N0}|p{2:N0}", snap.TradeEvents, snap.TradeCommitted, snap.TradePending)
-				: "—";
-			string drop = snap.TcpConnected && (snap.DroppedServer > 0 || snap.DroppedClient > 0)
-				? string.Format(CultureInfo.InvariantCulture, "drop srv{0} cli{1}", snap.DroppedServer, snap.DroppedClient)
-				: string.Empty;
+			bool live = snap.TcpConnected;
+			string l2 = live
+				? string.Format(CultureInfo.InvariantCulture, "L2   {0,8:N0} {1,8:N0} {2,6:N0}",
+					snap.DepthEvents, snap.DepthCommitted, snap.DepthPending)
+				: "L2      —      —      —";
+			string trd = live
+				? string.Format(CultureInfo.InvariantCulture, "Trd  {0,8:N0} {1,8:N0} {2,6:N0}",
+					snap.TradeEvents, snap.TradeCommitted, snap.TradePending)
+				: "Trd     —      —      —";
 
-			string prob = (visual == HudVisualState.TradeBuy || visual == HudVisualState.TradeSell)
-				? string.Format(CultureInfo.InvariantCulture, "P(fill) {0:P0}  P(TP) {1:P0}", snap.PFill, snap.PTarget)
-				: string.Empty;
+			string integrity = string.IsNullOrEmpty(snap.Integrity) ? "idle" : snap.Integrity;
+			long seqShown = live ? snap.LastAcceptedMarketSeq : 0;
+			string meta1 = live
+				? string.Format(CultureInfo.InvariantCulture, "int  {0,-10} seq  {1,8:N0}", integrity, seqShown)
+				: "int  disconnected";
+			string model = string.IsNullOrEmpty(snap.ModelStatus) ? "no_model" : snap.ModelStatus;
+			string meta2 = live
+				? string.Format(CultureInfo.InvariantCulture, "mdl  {0,-10} que  {1,8:N0}", model, snap.IngestQueueDepth)
+				: string.Format(CultureInfo.InvariantCulture, "mdl  {0}", model);
 
-			string pos = L2BrainRuntime.HasOpenPosition
-				? string.Format(CultureInfo.InvariantCulture, "Pos: {0}t  [Exit]", L2BrainRuntime.PositionTicksPnl)
-				: string.Empty;
+			var lines = new List<string>
+			{
+				string.Format(CultureInfo.InvariantCulture, "L2Brain · {0}", label),
+				"        rcv      cmt    pnd",
+				l2,
+				trd,
+				meta1,
+				meta2,
+			};
 
-			string text = string.Format(CultureInfo.InvariantCulture,
-				"L2Brain {0}\nL2 rcv|cmt|pnd: {1}\nTrd rcv|cmt|pnd: {2}\n{3}\n{4}{5}\nF8 Acc F9 Skp F10 Off F11 Xit",
-				label, depth, trades,
-				string.IsNullOrEmpty(snap.ModelStatus) ? "no_model" : snap.ModelStatus,
-				string.IsNullOrEmpty(drop) ? "" : drop + "\n",
-				string.IsNullOrEmpty(prob) ? (string.IsNullOrEmpty(pos) ? "" : pos) : prob + "\n" + pos);
+			if (live && (snap.DroppedServer > 0 || snap.DroppedClient > 0))
+			{
+				lines.Add(string.Format(CultureInfo.InvariantCulture, "drop srv{0} cli{1}",
+					snap.DroppedServer, snap.DroppedClient));
+			}
+			if (!string.IsNullOrEmpty(snap.StorageError))
+				lines.Add("stor " + snap.StorageError);
 
-			Brush bg = BackgroundForState(visual);
-			var font = new SimpleFont("Segoe UI", 9);
-			Draw.TextFixed(this, "L2BrainHud", text, DashboardPosition, Brushes.White, font, bg, bg, 90);
+			if (visual == HudVisualState.TradeBuy || visual == HudVisualState.TradeSell)
+			{
+				lines.Add(string.Format(CultureInfo.InvariantCulture, "P(fill) {0:P0}  P(TP) {1:P0}",
+					snap.PFill, snap.PTarget));
+			}
+			if (L2BrainRuntime.HasOpenPosition)
+			{
+				lines.Add(string.Format(CultureInfo.InvariantCulture, "Pos: {0}t  [Exit]",
+					L2BrainRuntime.PositionTicksPnl));
+			}
+
+			lines.Add("F8 Accept · F9 Skip · F10 Off · F11 Exit");
+			return string.Join("\n", lines);
 		}
 
 		private static Brush BackgroundForState(HudVisualState state)
@@ -338,6 +372,8 @@ namespace NinjaTrader.NinjaScript.Indicators
 					PFill = serverStatus.PFill,
 					PTarget = serverStatus.PTarget,
 					ExpiresMs = serverStatus.ExpiresMs,
+					LastAcceptedMarketSeq = serverStatus.LastAcceptedMarketSeq,
+					IngestQueueDepth = serverStatus.IngestQueueDepth,
 				};
 			}
 		}
@@ -473,6 +509,14 @@ namespace NinjaTrader.NinjaScript.Indicators
 				string storageErr = JsonString(json, "storage_error");
 				serverStatus.StorageError = storageErr;
 				ParseOpportunity(json);
+				if (JsonTryULong(json, "last_accepted_market_seq", out ulong las))
+				{
+					serverStatus.LastAcceptedMarketSeq = (long)las;
+					if (las > 0)
+						serverLastAcceptedMarketSeq = (long)las;
+				}
+				if (JsonTryULong(json, "ingest_queue_depth", out ulong iq))
+					serverStatus.IngestQueueDepth = (long)iq;
 			}
 			SyncRuntimeFromStatus();
 			lastServerStatusUtc = DateTime.UtcNow;
@@ -540,11 +584,21 @@ namespace NinjaTrader.NinjaScript.Indicators
 
 			string contract = Instrument != null ? Instrument.MasterInstrument.Name : string.Empty;
 			long resumeSeq;
-			lock (marketOrderLock)
-				resumeSeq = marketSeq;
-			string hello = string.Format(CultureInfo.InvariantCulture,
-				"{{\"type\":\"hello\",\"protocol_version\":{0},\"client\":\"ninjatrader8\",\"session_id\":\"{1}\",\"instrument\":\"{2}\",\"contract\":\"{3}\",\"last_market_seq\":{4}}}",
-				ProtocolVersion, Escape(sessionId), Escape(Instrument != null ? Instrument.FullName : ""), Escape(contract), resumeSeq);
+			lock (statusLock)
+				resumeSeq = serverLastAcceptedMarketSeq;
+			string hello;
+			if (resumeSeq > 0)
+			{
+				hello = string.Format(CultureInfo.InvariantCulture,
+					"{{\"type\":\"hello\",\"protocol_version\":{0},\"client\":\"ninjatrader8\",\"session_id\":\"{1}\",\"instrument\":\"{2}\",\"contract\":\"{3}\",\"last_market_seq\":{4}}}",
+					ProtocolVersion, Escape(sessionId), Escape(Instrument != null ? Instrument.FullName : ""), Escape(contract), resumeSeq);
+			}
+			else
+			{
+				hello = string.Format(CultureInfo.InvariantCulture,
+					"{{\"type\":\"hello\",\"protocol_version\":{0},\"client\":\"ninjatrader8\",\"session_id\":\"{1}\",\"instrument\":\"{2}\",\"contract\":\"{3}\"}}",
+					ProtocolVersion, Escape(sessionId), Escape(Instrument != null ? Instrument.FullName : ""), Escape(contract));
+			}
 			WriteFrameSafe(hello);
 			DateTime deadline = DateTime.UtcNow.AddSeconds(5);
 			while (DateTime.UtcNow < deadline)

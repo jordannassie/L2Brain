@@ -40,7 +40,7 @@ Corrupt legacy `depth_events.parquet` files are **quarantined** to `data\quarant
 | Grey | WAITING (validated model, no active signal) |
 | Green / Red | TRADE BUY / SELL (only when server sends a real opportunity) |
 
-Counters show `received (committed)` from the Python service. Probabilities appear **only** when an opportunity object is present (never fabricated).
+Counters show **rcv / cmt / pnd** (received, committed to Parquet, pending) from the Python service. Layout: [ninjatrader/Indicators/L2Brain_Dashboard.txt](ninjatrader/Indicators/L2Brain_Dashboard.txt). On TCP reconnect, `hello.last_market_seq` must match server `last_accepted_market_seq` (not the client’s local counter). Probabilities appear **only** when an opportunity object is present (never fabricated).
 
 Hotkeys: **F8** Accept · **F9** Skip · **F10** Disable signals · **F11** Exit (requires optional `L2BrainSim` + explicit enable execution).
 

@@ -25,7 +25,9 @@ Server → `hello_ack` (includes live `depth_events`, `trade_events`, `model_sta
 
 **Market events** (`depth_event`, `market_data`, `gap_event`) MUST include monotonic `local_seq` on the market stream only. Control messages (`heartbeat`, `connection_event`, `user_action`) MUST NOT carry `local_seq` (they must not advance market gap detection).
 
-`hello` may include `last_market_seq` on TCP reconnect so the server resumes gap tracking.
+`hello` may include `last_market_seq` on TCP reconnect so the server resumes gap tracking. The client MUST set this from the server’s `last_accepted_market_seq` (last market event the server accepted), not from its locally generated sequence counter.
+
+All status-bearing messages (`hello_ack`, `heartbeat_ack`, `status_push`, `stats`) include `last_accepted_market_seq` (0 when none received yet).
 
 - `depth_event` — L2 add/update/remove with `side`, `operation`, `position`, `price`, `volume`, BBO snapshot fields.
 - `market_data` — last/bid/ask prints.
