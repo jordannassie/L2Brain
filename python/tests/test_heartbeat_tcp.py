@@ -1,15 +1,17 @@
 import asyncio
+import json
+from pathlib import Path
 
 import pytest
 
 from l2brain.config import Settings
 from l2brain.protocol.codec import decode_messages, encode_message
-from l2brain.server.tcp_server import ClientSession, ServerRuntime, ingest_worker
+from l2brain.server.tcp_server import ClientSession, RecordingContext, ingest_worker
 from l2brain.state import ServiceState
 
 
 @pytest.mark.asyncio
-async def test_heartbeat_ack(tmp_path):
+async def test_heartbeat_ack(tmp_path: Path):
     settings = Settings(
         host="127.0.0.1",
         port=7878,
@@ -19,11 +21,12 @@ async def test_heartbeat_ack(tmp_path):
         parquet_flush_seconds=0.1,
     )
     state = ServiceState()
-    runtime = ServerRuntime(ingest_queue=asyncio.Queue(maxsize=1000))
-    worker = asyncio.create_task(ingest_worker(state, runtime))
+    recording = RecordingContext()
+    q: asyncio.Queue = asyncio.Queue(maxsize=1000)
+    worker = asyncio.create_task(ingest_worker(settings, state, q, recording))
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        session = ClientSession(settings, state, runtime)
+        session = ClientSession(settings, state, recording, q)
         await session.handle(reader, writer)
 
     server = await asyncio.start_server(handler, "127.0.0.1", 0)
@@ -52,7 +55,8 @@ async def test_heartbeat_ack(tmp_path):
             for m in msgs:
                 if m.get("type") == "hello_ack":
                     acked = True
-                    assert m.get("hud_mode") == "recording"
+                    assert m.get("model_status") == "no_model"
+                    assert m.get("signal_state") == "none"
             if acked:
                 break
         assert acked
@@ -69,8 +73,7 @@ async def test_heartbeat_ack(tmp_path):
             for m in msgs:
                 if m.get("type") == "heartbeat_ack":
                     got_hb = True
-                    assert m["depth_events"] >= m.get("trade_events", 0) or True
-                    assert "ingest_queue_depth" in m
+                    assert "depth_events" in m
             if got_hb:
                 break
         assert got_hb

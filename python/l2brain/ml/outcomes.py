@@ -17,3 +17,22 @@ def record_outcome(data_dir: Path, payload: dict[str, Any]) -> None:
     path = outcomes_path(data_dir)
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(payload, separators=(",", ":")) + "\n")
+
+
+def record_opportunity_action(
+    data_dir: Path,
+    *,
+    opportunity_id: str,
+    action: str,
+    instrument: str,
+    meta: dict[str, Any] | None = None,
+) -> None:
+    record_outcome(
+        data_dir,
+        {
+            "opportunity_id": opportunity_id,
+            "action": action,
+            "instrument": instrument,
+            "meta": meta or {},
+        },
+    )

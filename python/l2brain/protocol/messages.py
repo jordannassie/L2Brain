@@ -19,6 +19,7 @@ class MessageType(StrEnum):
     HEARTBEAT_ACK = "heartbeat_ack"
     STATUS_PUSH = "status_push"
     SESSION_END = "session_end"
+    USER_ACTION = "user_action"
 
 
 REQUIRED_HELLO = frozenset(

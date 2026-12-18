@@ -4,9 +4,10 @@ from pathlib import Path
 import pyarrow.parquet as pq
 
 from l2brain.storage.parquet_writer import ParquetSessionWriter
+from l2brain.storage.session_catalog import validate_session_folder
 
 
-def test_parquet_roundtrip(tmp_path: Path):
+def test_parquet_chunk_roundtrip(tmp_path: Path):
     w = ParquetSessionWriter(tmp_path, "sess-1", flush_rows=1, flush_seconds=0.01)
     w.write_session_meta(
         {
@@ -46,11 +47,16 @@ def test_parquet_roundtrip(tmp_path: Path):
         }
     )
     w.close()
-    depth_path = tmp_path / "sessions" / "sess-1" / "depth_events.parquet"
-    trades_path = tmp_path / "sessions" / "sess-1" / "trades.parquet"
-    assert depth_path.exists()
-    assert trades_path.exists()
-    assert pq.read_table(depth_path).num_rows == 1
-    assert pq.read_table(trades_path).num_rows == 1
-    meta = json.loads((tmp_path / "sessions" / "sess-1" / "session_meta.json").read_text())
+    session = tmp_path / "sessions" / "sess-1"
+    depth_chunks = list((session / "chunks").glob("depth_*.parquet"))
+    trade_chunks = list((session / "chunks").glob("trade_*.parquet"))
+    assert len(depth_chunks) == 1
+    assert len(trade_chunks) == 1
+    assert pq.read_table(depth_chunks[0]).num_rows == 1
+    assert pq.read_table(trade_chunks[0]).num_rows == 1
+    valid, reason = validate_session_folder(session)
+    assert valid, reason
+    meta = json.loads((session / "session_meta.json").read_text())
     assert meta["instrument"] == "NQ"
+    assert w.depth_events_committed == 1
+    assert w.trade_events_committed == 1

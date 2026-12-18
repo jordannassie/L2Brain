@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "l2brain"
-version = "0.2.0"
+version = "0.1.0"
 description = "L2Brain local AI service for NinjaTrader Level 2 recording"
 requires-python = ">=3.11"
 dependencies = [
@@ -22,6 +22,8 @@ dev = [
 ml = [
   "lightgbm>=4.0.0",
   "numpy>=1.26.0",
+  "pandas>=2.0.0",
+  "scikit-learn>=1.3.0",
 ]
 
 [project.scripts]

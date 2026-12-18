@@ -7,7 +7,8 @@ import pytest
 
 from l2brain.config import Settings
 from l2brain.protocol.codec import encode_message
-from l2brain.server.tcp_server import ClientSession, ServerRuntime, ingest_worker
+from l2brain.engine.pipeline import MarketPipeline
+from l2brain.server.tcp_server import ClientSession, RecordingContext, ingest_worker
 from l2brain.state import ServiceState
 
 
@@ -26,15 +27,17 @@ async def test_tcp_ingest_fixture(tmp_path: Path, fixture_messages: list):
         port=7878,
         data_dir=tmp_path,
         queue_maxsize=10_000,
-        parquet_flush_rows=10,
+        parquet_flush_rows=1,
         parquet_flush_seconds=0.1,
     )
     state = ServiceState()
-    runtime = ServerRuntime(ingest_queue=asyncio.Queue(maxsize=10_000))
-    worker = asyncio.create_task(ingest_worker(state, runtime))
+    recording = RecordingContext()
+    recording.pipeline = MarketPipeline(tmp_path, state)
+    q: asyncio.Queue = asyncio.Queue(maxsize=10_000)
+    worker = asyncio.create_task(ingest_worker(settings, state, q, recording))
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        session = ClientSession(settings, state, runtime)
+        session = ClientSession(settings, state, recording, q)
         await session.handle(reader, writer)
 
     server = await asyncio.start_server(handler, "127.0.0.1", 0)
@@ -46,8 +49,8 @@ async def test_tcp_ingest_fixture(tmp_path: Path, fixture_messages: list):
             writer.write(encode_message(msg))
             await writer.drain()
         await asyncio.sleep(0.5)
-        if runtime.recording.parquet:
-            runtime.recording.parquet.close()
+        if recording.parquet:
+            recording.parquet.close()
         writer.close()
         await writer.wait_closed()
 
@@ -57,6 +60,8 @@ async def test_tcp_ingest_fixture(tmp_path: Path, fixture_messages: list):
 
     assert state.depth_events >= 2
     assert state.trade_events >= 1
-    depth = tmp_path / "sessions" / "test-session-001" / "depth_events.parquet"
-    assert depth.exists()
-    assert pq.read_table(depth).num_rows >= 2
+    chunks = list((tmp_path / "sessions" / "test-session-001" / "chunks").glob("depth_*.parquet"))
+    assert chunks
+    total_rows = sum(pq.read_table(p).num_rows for p in chunks)
+    assert total_rows >= 2
+    assert state.depth_events_committed >= 2

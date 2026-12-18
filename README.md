@@ -1,75 +1,81 @@
 # L2Brain
 
-Local AI trading copilot for **NinjaTrader 8**: Level 2 recording, order-book features, optional LightGBM inference, and a compact chart HUD.
+Local AI trading copilot for **NinjaTrader 8**: Level 2 recording, order-book features, local LightGBM research, and manual chart approval (Sim101 execution optional and **disabled by default**).
 
-**Install path (Windows ZIP):** `C:\L2Brain-main` — edit `scripts\update.bat` if yours differs.
+**Status:** Phases 1–8 in progress — recorder (atomic Parquet chunks), live book + features, ML pipeline skeleton, compact chart HUD. **Requires NT8 verification on Windows** for WPF buttons, preview lines, and `L2BrainSim` strategy.
 
-## Rollback
+## Permanent Windows install (`C:\L2Brain-main`)
 
-```bat
-git checkout pre-phase5-20251218
-```
-
-(Tag exists for git clones; ZIP users should keep a `Backup.bat` archive before updating.)
-
-## Windows — simple operations
+ZIP installs (no git) should use the root launchers:
 
 | Script | Purpose |
 |--------|---------|
-| `Start.bat` | Start Python brain (status UI) |
-| `Stop.bat` | Graceful shutdown (flush Parquet) |
-| `Update.bat` | Copy new code into `C:\L2Brain-main` **without touching `data\`** |
-| `Backup.bat` | Zip `data\` (sessions, models, memory) to `backups\` |
-| `Restore.bat` | `Restore.bat backups\l2brain-backup-....zip` |
+| `Update.bat` | Refresh code from extracted repo; **preserves** `data\`, `.venv`, models |
+| `Backup.bat` | Zip `data\` (sessions, models, memory) |
+| `Restore.bat` | Restore backup on another PC |
+| `Start.bat` / `Stop.bat` | Start brain UI / request graceful shutdown |
 
-### Update from a new GitHub ZIP
+After updating, copy:
 
-1. Extract the new ZIP to e.g. `C:\L2Brain-update`.
-2. Open Command Prompt:
-   ```bat
-   cd C:\L2Brain-update
-   Update.bat
-   ```
-   (If needed, edit `INSTALL=C:\L2Brain-main` inside `scripts\update.bat`.)
-3. Copy `ninjatrader\Indicators\L2Brain.cs` → NT8 Custom\Indicators → **F5**.
-4. `Stop.bat` then `Start.bat` on the install folder.
+- `ninjatrader\Indicators\L2Brain.cs` → NT8 `Custom\Indicators\`
+- `ninjatrader\Strategies\L2BrainSim.cs` → NT8 `Custom\Strategies\` (optional Sim execution)
 
-First-time setup: `scripts\setup.bat` inside `C:\L2Brain-main`.
+Press **F5** in NinjaScript Editor.
 
-## NT8 indicator
+## Recording storage (chunk_v1)
 
-- Source: `ninjatrader/Indicators/L2Brain.cs` and identical `L2Brain.txt`.
-- HUD: orange ERROR/DISCONNECTED, blue RECORDING, grey WAITING, green/red TRADE (only with server `prediction`).
-- WPF buttons: ACCEPT, SKIP, EXIT + hotkeys **F8–F11**.
-- Preview EN/SL/TP lines are **not orders**.
-- **Enable sim execution** defaults **off**; restricted to **Sim101**.
+Sessions are stored under `data\sessions\<session_id>\`:
 
-## Python (dev)
+- `chunks\depth_*.parquet` / `chunks\trade_*.parquet` — **atomic append-only** files (no read-and-rewrite)
+- `manifest.json` — chunk index and session status
 
-```bash
-cd python && pip install -e ".[dev]" && pytest
-```
+Corrupt legacy `depth_events.parquet` files are **quarantined** to `data\quarantine\sessions\` (never deleted). Quarantined data is excluded from ML training. A new NT8 session can start immediately after a storage failure.
 
-ML extras: `pip install -e ".[ml]"`
+## Dashboard HUD states
 
-Train challenger (does not auto-promote):
+| Color | State |
+|-------|--------|
+| Orange | DISCONNECTED / ERROR |
+| Blue | RECORDING (`no_model`) |
+| Grey | WAITING (validated model, no active signal) |
+| Green / Red | TRADE BUY / SELL (only when server sends a real opportunity) |
+
+Counters show `received (committed)` from the Python service. Probabilities appear **only** when an opportunity object is present (never fabricated).
+
+Hotkeys: **F8** Accept · **F9** Skip · **F10** Disable signals · **F11** Exit (requires optional `L2BrainSim` + explicit enable execution).
+
+## Dev quick start
 
 ```bash
-python -m l2brain.ml.train --data-dir ../data --instrument NQ
+cd python
+python3.11 -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -e ".[dev]"
+pytest
+python -m l2brain
 ```
 
-## Tested vs needs Windows verification
+ML training extras: `pip install -e ".[dev,ml]"`
 
-| Component | Automated tests | Windows NT8 verify |
-|-----------|-----------------|---------------------|
-| Protocol / TCP / Parquet | ✅ pytest | — |
-| Order book / features | ✅ pytest | — |
-| Recorder counters / flush | ✅ pytest | Live L2 session recommended |
-| HUD / WPF buttons / hotkeys | — | **Required** |
-| `Draw.HorizontalLine` preview | — | **Required** |
-| Sim101 order submit | — | **Required** with `EnableSimExecution=true` |
+## Rollback
+
+Git tag: `rollback-pre-atomic-parquet-2026-12-18` (pre-chunk recorder).
 
 ## Documentation
 
 - [ROADMAP.md](ROADMAP.md)
 - [AGENTS.md](AGENTS.md)
+- [python/l2brain/protocol/PROTOCOL.md](python/l2brain/protocol/PROTOCOL.md)
+
+## Tested vs needs NT8
+
+| Tested (automated) | Needs Windows NT8 |
+|--------------------|-------------------|
+| TCP protocol, heartbeats, status | NinjaScript compile |
+| Atomic Parquet + quarantine | WPF ACCEPT/SKIP/EXIT placement |
+| Order book + feature engine | Preview EN/TP/SL lines on chart |
+| ML registry / no signal without validated model | Sim101 order flow via `L2BrainSim` |
+
+## License
+
+Proprietary — see repository owner.

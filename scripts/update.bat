@@ -19,6 +19,11 @@ if not exist "%INSTALL%\data" (
 echo Updating code into %INSTALL% (data preserved)...
 robocopy "%SRC%\python\l2brain" "%INSTALL%\python\l2brain" /E /XO /NFL /NDL /NJH /NJS /nc /ns /np
 robocopy "%SRC%\ninjatrader" "%INSTALL%\ninjatrader" /E /XO /NFL /NDL /NJH /NJS /nc /ns /np
+if exist "%SRC%\Update.bat" copy /Y "%SRC%\Update.bat" "%INSTALL%\Update.bat" >nul
+if exist "%SRC%\Start.bat" copy /Y "%SRC%\Start.bat" "%INSTALL%\Start.bat" >nul
+if exist "%SRC%\Stop.bat" copy /Y "%SRC%\Stop.bat" "%INSTALL%\Stop.bat" >nul
+if exist "%SRC%\Backup.bat" copy /Y "%SRC%\Backup.bat" "%INSTALL%\Backup.bat" >nul
+if exist "%SRC%\Restore.bat" copy /Y "%SRC%\Restore.bat" "%INSTALL%\Restore.bat" >nul
 robocopy "%SRC%\scripts" "%INSTALL%\scripts" /E /XO /NFL /NDL /NJH /NJS /nc /ns /np
 copy /Y "%SRC%\README.md" "%INSTALL%\README.md" >nul
 copy /Y "%SRC%\AGENTS.md" "%INSTALL%\AGENTS.md" >nul

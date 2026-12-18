@@ -37,20 +37,6 @@ Local, self-improving AI trading copilot for NinjaTrader 8. Learns from Level 2 
 - Independent model validation and rollback
 - Compatibility with existing Heikin Ashi charts
 
-## Current status (2025-12-18)
-
-| Area | Status |
-|------|--------|
-| Recorder + Parquet | **Shipped** — counter sync, queue depth in status, `goodbye` flush |
-| Order book + features | **Shipped** — live reconstruction + rolling microstructure (Python) |
-| ML / LightGBM | **Partial** — registry, train/validate/backtest CLIs; promotion requires validation report |
-| Live predictions | **Gated** — only promoted+validated models; default `no_model` |
-| NT8 HUD + preview lines | **Shipped** — requires Windows compile/UI verification |
-| Sim101 execution | **Off by default** — `EnableSimExecution`; NT8 order API verify on Windows |
-| Windows ZIP updates | **Shipped** — `Update.bat`, `Backup.bat`, `Restore.bat` at repo root |
-
-Rollback git tag: `pre-phase5-20251218`.
-
 ## Phases
 
 ### 1. Project foundation
@@ -65,11 +51,11 @@ Versioned TCP protocol (NT8 ↔ Python), connection lifecycle, heartbeats, backp
 ### 4. Persistent market memory
 Parquet schemas for depth and trades, partitioned storage, sequence integrity, replay-friendly layout (DuckDB wiring in phase 7).
 
-### 5. Order-book reconstruction ✅ (live path)
-`python/l2brain/book/orderbook.py` — in-memory book from depth events during ingest.
+### 5. Order-book reconstruction
+In-memory book from event stream; snapshots for features.
 
-### 6. Feature engineering ✅ (live path)
-`python/l2brain/features/engine.py` — imbalance, walls, absorption/replenish/stack-pull, aggression, sweeps, velocity/volatility across 500ms–10s windows.
+### 6. Feature engineering
+Microstructure features from L2 and trades.
 
 ### 7. Historical market replay
 Time-ordered replay from Parquet/DuckDB for research.

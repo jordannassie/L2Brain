@@ -24,10 +24,11 @@ class ServiceState:
     model_status: str = "no_model"
     signal_state: str = "none"
     active_opportunity_id: str | None = None
-    events_queued: int = 0
-    ingest_queue_depth: int = 0
+    opportunity: dict | None = None
+    storage_error: str | None = None
+    depth_events_committed: int = 0
+    trade_events_committed: int = 0
     last_integrity_note: str = "ok"
-    hud_mode: str = "recording"
     _eps_window_start: float = field(default_factory=time.monotonic)
     _eps_window_count: int = 0
     events_per_second: float = 0.0

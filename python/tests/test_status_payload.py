@@ -5,6 +5,7 @@ from l2brain.state import ServiceState
 
 def test_heartbeat_ack_fields():
     state = ServiceState()
+    state.connected = True
     state.depth_events = 10
     state.trade_events = 2
     msg = heartbeat_ack(state)
@@ -15,6 +16,8 @@ def test_heartbeat_ack_fields():
     assert msg["signal_state"] == "none"
     assert msg["integrity_ok"] is True
     assert "probability" not in msg
+    assert msg["ui_state"] == "RECORDING"
+    assert "depth_events_committed" in msg
 
 
 def test_stats_shape():

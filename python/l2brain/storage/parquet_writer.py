@@ -9,6 +9,9 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from l2brain.storage.atomic_io import ParquetIOError, atomic_write_json, validate_parquet_file
+from l2brain.storage.session_catalog import MANIFEST
+
 DEPTH_SCHEMA = pa.schema(
     [
         ("session_id", pa.string()),
@@ -44,19 +47,10 @@ TRADE_SCHEMA = pa.schema(
     ]
 )
 
-META_SCHEMA = pa.schema(
-    [
-        ("session_id", pa.string()),
-        ("started_at", pa.string()),
-        ("instrument", pa.string()),
-        ("contract", pa.string()),
-        ("client", pa.string()),
-        ("protocol_version", pa.int32()),
-    ]
-)
-
 
 class ParquetSessionWriter:
+    """Append-only atomic chunk writer (no read-and-rewrite of live files)."""
+
     def __init__(self, data_dir: Path, session_id: str, flush_rows: int, flush_seconds: float) -> None:
         self.data_dir = data_dir
         self.session_id = session_id
@@ -68,6 +62,28 @@ class ParquetSessionWriter:
         self._trade_rows: list[dict[str, Any]] = []
         self._last_flush = time.monotonic()
         self.bytes_written = 0
+        self.depth_events_committed = 0
+        self.trade_events_committed = 0
+        self._depth_chunk_idx = 0
+        self._trade_chunk_idx = 0
+        self._closed = False
+        self._manifest_path = self.session_dir / MANIFEST
+        self._manifest: dict[str, Any] = {
+            "session_id": session_id,
+            "format": "chunk_v1",
+            "depth_chunks": [],
+            "trade_chunks": [],
+            "legacy_readonly": [],
+            "status": "open",
+        }
+        self._load_manifest()
+
+    def _load_manifest(self) -> None:
+        if self._manifest_path.exists():
+            data = json.loads(self._manifest_path.read_text(encoding="utf-8"))
+            self._manifest.update(data)
+            self._depth_chunk_idx = len(self._manifest.get("depth_chunks", []))
+            self._trade_chunk_idx = len(self._manifest.get("trade_chunks", []))
 
     def write_session_meta(self, hello: dict[str, Any]) -> None:
         meta_path = self.session_dir / "session_meta.json"
@@ -79,48 +95,53 @@ class ParquetSessionWriter:
             "client": hello.get("client"),
             "protocol_version": hello.get("protocol_version"),
         }
-        meta_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        atomic_write_json(meta_path, payload)
+        self._persist_manifest()
 
     def append_depth(self, msg: dict[str, Any]) -> None:
+        self._ensure_open()
         now_ms = int(time.time() * 1000)
-        self._depth_rows.append(
-            {
-                "session_id": self.session_id,
-                "local_seq": int(msg["local_seq"]),
-                "instrument": str(msg["instrument"]),
-                "ts_exchange_ms": int(msg.get("ts_exchange_ms") or 0),
-                "ts_local_ms": int(msg.get("ts_local_ms") or now_ms),
-                "side": str(msg["side"]),
-                "operation": str(msg["operation"]),
-                "position": int(msg["position"]),
-                "price": float(msg["price"]),
-                "volume": int(msg["volume"]),
-                "market_data_type": str(msg.get("market_data_type", "")),
-                "best_bid": float(msg.get("best_bid") or 0.0),
-                "best_ask": float(msg.get("best_ask") or 0.0),
-                "ingest_ts_ms": now_ms,
-            }
-        )
+        self._depth_rows.append(self._depth_row(msg, now_ms))
         self._maybe_flush()
 
     def append_trade(self, msg: dict[str, Any]) -> None:
+        self._ensure_open()
         now_ms = int(time.time() * 1000)
-        self._trade_rows.append(
-            {
-                "session_id": self.session_id,
-                "local_seq": int(msg["local_seq"]),
-                "instrument": str(msg["instrument"]),
-                "ts_exchange_ms": int(msg.get("ts_exchange_ms") or 0),
-                "ts_local_ms": int(msg.get("ts_local_ms") or now_ms),
-                "market_data_type": str(msg.get("market_data_type", "")),
-                "price": float(msg["price"]),
-                "volume": int(msg["volume"]),
-                "best_bid": float(msg.get("best_bid") or 0.0),
-                "best_ask": float(msg.get("best_ask") or 0.0),
-                "ingest_ts_ms": now_ms,
-            }
-        )
+        self._trade_rows.append(self._trade_row(msg, now_ms))
         self._maybe_flush()
+
+    def _depth_row(self, msg: dict[str, Any], now_ms: int) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "local_seq": int(msg["local_seq"]),
+            "instrument": str(msg["instrument"]),
+            "ts_exchange_ms": int(msg.get("ts_exchange_ms") or 0),
+            "ts_local_ms": int(msg.get("ts_local_ms") or now_ms),
+            "side": str(msg["side"]),
+            "operation": str(msg["operation"]),
+            "position": int(msg["position"]),
+            "price": float(msg["price"]),
+            "volume": int(msg["volume"]),
+            "market_data_type": str(msg.get("market_data_type", "")),
+            "best_bid": float(msg.get("best_bid") or 0.0),
+            "best_ask": float(msg.get("best_ask") or 0.0),
+            "ingest_ts_ms": now_ms,
+        }
+
+    def _trade_row(self, msg: dict[str, Any], now_ms: int) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "local_seq": int(msg["local_seq"]),
+            "instrument": str(msg["instrument"]),
+            "ts_exchange_ms": int(msg.get("ts_exchange_ms") or 0),
+            "ts_local_ms": int(msg.get("ts_local_ms") or now_ms),
+            "market_data_type": str(msg.get("market_data_type", "")),
+            "price": float(msg["price"]),
+            "volume": int(msg["volume"]),
+            "best_bid": float(msg.get("best_bid") or 0.0),
+            "best_ask": float(msg.get("best_ask") or 0.0),
+            "ingest_ts_ms": now_ms,
+        }
 
     def _maybe_flush(self) -> None:
         total = len(self._depth_rows) + len(self._trade_rows)
@@ -128,33 +149,63 @@ class ParquetSessionWriter:
             self.flush()
 
     def flush(self) -> None:
+        if self._closed:
+            return
         if self._depth_rows:
-            path = self.session_dir / "depth_events.parquet"
-            self._append_table(path, DEPTH_SCHEMA, self._depth_rows)
+            self._write_chunk("depth", DEPTH_SCHEMA, self._depth_rows, self._depth_chunk_idx)
+            self.depth_events_committed += len(self._depth_rows)
+            self._depth_chunk_idx += 1
             self._depth_rows.clear()
         if self._trade_rows:
-            path = self.session_dir / "trades.parquet"
-            self._append_table(path, TRADE_SCHEMA, self._trade_rows)
+            self._write_chunk("trade", TRADE_SCHEMA, self._trade_rows, self._trade_chunk_idx)
+            self.trade_events_committed += len(self._trade_rows)
+            self._trade_chunk_idx += 1
             self._trade_rows.clear()
         self._last_flush = time.monotonic()
+        self._persist_manifest()
 
-    def _append_table(self, path: Path, schema: pa.Schema, rows: list[dict[str, Any]]) -> None:
+    def _write_chunk(
+        self, kind: str, schema: pa.Schema, rows: list[dict[str, Any]], idx: int
+    ) -> None:
+        rel = f"chunks/{kind}_{idx:06d}.parquet"
+        path = self.session_dir / rel
+        tmp = path.with_suffix(".parquet.tmp")
+        path.parent.mkdir(parents=True, exist_ok=True)
         table = pa.Table.from_pylist(rows, schema=schema)
-        if path.exists():
-            existing = pq.read_table(path)
-            combined = pa.concat_tables([existing, table])
-            pq.write_table(combined, path)
-            self.bytes_written += table.nbytes
-        else:
-            pq.write_table(table, path)
-            self.bytes_written += table.nbytes
+        try:
+            pq.write_table(table, tmp)
+            if not validate_parquet_file(tmp):
+                raise ParquetIOError(f"chunk failed validation: {rel}")
+            import os
+
+            os.replace(tmp, path)
+        except Exception as exc:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+            raise ParquetIOError(str(exc)) from exc
+        self.bytes_written += path.stat().st_size
+        key = "depth_chunks" if kind == "depth" else "trade_chunks"
+        self._manifest.setdefault(key, []).append(rel)
+
+    def _persist_manifest(self) -> None:
+        atomic_write_json(self._manifest_path, self._manifest)
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise ParquetIOError("session writer closed")
 
     def storage_bytes(self) -> int:
-        total = self.bytes_written
+        total = 0
         for p in self.session_dir.rglob("*"):
-            if p.is_file():
+            if p.is_file() and not p.name.endswith(".tmp"):
                 total += p.stat().st_size
         return total
 
     def close(self) -> None:
+        if self._closed:
+            return
         self.flush()
+        self._manifest["status"] = "closed"
+        self._manifest["closed_at"] = datetime.now(timezone.utc).isoformat()
+        self._persist_manifest()
+        self._closed = True
