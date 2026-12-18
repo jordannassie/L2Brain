@@ -27,7 +27,13 @@ Server → `hello_ack` (includes live `depth_events`, `trade_events`, `model_sta
 
 `hello` may include `last_market_seq` on TCP reconnect so the server resumes gap tracking. The client MUST set this from the server’s `last_accepted_market_seq` (last market event the server accepted), not from its locally generated sequence counter.
 
-All status-bearing messages (`hello_ack`, `heartbeat_ack`, `status_push`, `stats`) include `last_accepted_market_seq` (0 when none received yet).
+All status-bearing messages (`hello_ack`, `heartbeat_ack`, `status_push`, `stats`) include:
+
+- `last_received_market_seq` — highest market `local_seq` enqueued on the server (client ack / retry watermark).
+- `last_accepted_market_seq` — highest market `local_seq` processed by ingest (0 when none yet).
+- `market_duplicates_suppressed` — replays dropped server-side without double-writing Parquet.
+
+The NT8 client keeps unacked market frames until `last_received_market_seq` catches up, replays them after TCP reconnect, and sends `hello.last_market_seq` from the last server accepted seq.
 
 - `depth_event` — L2 add/update/remove with `side`, `operation`, `position`, `price`, `volume`, BBO snapshot fields.
 - `market_data` — last/bid/ask prints.

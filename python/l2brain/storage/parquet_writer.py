@@ -84,9 +84,13 @@ class ParquetSessionWriter:
             self._manifest.update(data)
             self._depth_chunk_idx = len(self._manifest.get("depth_chunks", []))
             self._trade_chunk_idx = len(self._manifest.get("trade_chunks", []))
+            self.depth_events_committed = int(self._manifest.get("depth_rows_committed", 0))
+            self.trade_events_committed = int(self._manifest.get("trade_rows_committed", 0))
 
     def write_session_meta(self, hello: dict[str, Any]) -> None:
         meta_path = self.session_dir / "session_meta.json"
+        if meta_path.exists():
+            return
         payload = {
             "session_id": self.session_id,
             "started_at": datetime.now(timezone.utc).isoformat(),
@@ -97,6 +101,10 @@ class ParquetSessionWriter:
         }
         atomic_write_json(meta_path, payload)
         self._persist_manifest()
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
 
     def append_depth(self, msg: dict[str, Any]) -> None:
         self._ensure_open()
@@ -188,6 +196,8 @@ class ParquetSessionWriter:
         self._manifest.setdefault(key, []).append(rel)
 
     def _persist_manifest(self) -> None:
+        self._manifest["depth_rows_committed"] = self.depth_events_committed
+        self._manifest["trade_rows_committed"] = self.trade_events_committed
         atomic_write_json(self._manifest_path, self._manifest)
 
     def _ensure_open(self) -> None:

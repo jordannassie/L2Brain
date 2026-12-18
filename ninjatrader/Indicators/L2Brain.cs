@@ -47,9 +47,13 @@ namespace NinjaTrader.NinjaScript.Indicators
 
 		private long marketSeq;
 		private long serverLastAcceptedMarketSeq;
+		private long serverLastReceivedMarketSeq;
 		private readonly object marketOrderLock = new object();
+		private readonly object unackedLock = new object();
 		private string sessionId = string.Empty;
-		private ConcurrentQueue<byte[]> outboundQueue;
+		private ConcurrentQueue<byte[]> controlOutbound;
+		private readonly List<UnackedMarketFrame> unackedMarket = new List<UnackedMarketFrame>();
+		private int unackedSendIndex;
 		private Thread senderThread;
 		private volatile bool senderRunning;
 		private TcpClient tcpClient;
@@ -70,6 +74,12 @@ namespace NinjaTrader.NinjaScript.Indicators
 		private ServerStatus serverStatus = new ServerStatus();
 		private Canvas hudCanvas;
 		private bool hudAttached;
+
+		private sealed class UnackedMarketFrame
+		{
+			public long Seq;
+			public byte[] Frame;
+		}
 
 		private sealed class ServerStatus
 		{
@@ -134,7 +144,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 			{
 				sessionId = string.Format(CultureInfo.InvariantCulture, "nt8-{0:yyyyMMdd-HHmmss}-{1}",
 					DateTime.UtcNow, Guid.NewGuid().ToString("N").Substring(0, 8));
-				outboundQueue = new ConcurrentQueue<byte[]>();
+				controlOutbound = new ConcurrentQueue<byte[]>();
 			}
 			else if (State == State.DataLoaded)
 			{
@@ -439,7 +449,8 @@ namespace NinjaTrader.NinjaScript.Indicators
 			long cliDrop = Interlocked.Read(ref droppedEvents);
 			string json = string.Format(CultureInfo.InvariantCulture,
 				"{{\"type\":\"heartbeat\",\"ts_local_ms\":{0},\"client_dropped_events\":{1}}}", tsLocal, cliDrop);
-			WriteFrameSafe(json);
+			EnqueueControlJson(json);
+			FlushOutbound();
 		}
 
 		private void PumpInbound()
@@ -514,6 +525,14 @@ namespace NinjaTrader.NinjaScript.Indicators
 					serverStatus.LastAcceptedMarketSeq = (long)las;
 					if (las > 0)
 						serverLastAcceptedMarketSeq = (long)las;
+				}
+				if (JsonTryULong(json, "last_received_market_seq", out ulong lrs))
+				{
+					if (lrs >= (ulong)serverLastReceivedMarketSeq)
+					{
+						serverLastReceivedMarketSeq = (long)lrs;
+						PruneUnackedMarket(serverLastReceivedMarketSeq);
+					}
 				}
 				if (JsonTryULong(json, "ingest_queue_depth", out ulong iq))
 					serverStatus.IngestQueueDepth = (long)iq;
@@ -664,13 +683,51 @@ namespace NinjaTrader.NinjaScript.Indicators
 		private void FlushOutbound()
 		{
 			int sent = 0;
-			while (sent < SendBatchSize && outboundQueue.TryDequeue(out byte[] frame))
+			while (sent < SendBatchSize && controlOutbound.TryDequeue(out byte[] frame))
 			{
 				WriteFrameBytes(frame);
 				sent++;
 			}
+			if (sent < SendBatchSize)
+				sent += FlushUnackedMarket(SendBatchSize - sent);
 			if (sent == 0)
 				Thread.Sleep(10);
+		}
+
+		private int FlushUnackedMarket(int budget)
+		{
+			if (budget <= 0)
+				return 0;
+			lock (unackedLock)
+			{
+				int n = 0;
+				while (unackedSendIndex < unackedMarket.Count && n < budget)
+				{
+					WriteFrameBytes(unackedMarket[unackedSendIndex].Frame);
+					unackedSendIndex++;
+					n++;
+				}
+				return n;
+			}
+		}
+
+		private void PruneUnackedMarket(long receivedSeq)
+		{
+			lock (unackedLock)
+			{
+				int idx = 0;
+				while (idx < unackedMarket.Count && unackedMarket[idx].Seq <= receivedSeq)
+					idx++;
+				if (idx > 0)
+					unackedMarket.RemoveRange(0, idx);
+				unackedSendIndex = 0;
+			}
+		}
+
+		private void ResetUnackedSendCursor()
+		{
+			lock (unackedLock)
+				unackedSendIndex = 0;
 		}
 
 		private void WriteFrame(string json)
@@ -709,12 +766,18 @@ namespace NinjaTrader.NinjaScript.Indicators
 		{
 			if (!handshakeComplete)
 				return;
-			while (outboundQueue.TryDequeue(out byte[] frame))
+			while (controlOutbound.TryDequeue(out byte[] frame))
 			{
 				try { WriteFrameBytes(frame); }
 				catch (SocketException) { break; }
 				catch (IOException) { break; }
 			}
+			try
+			{
+				FlushUnackedMarket(int.MaxValue);
+			}
+			catch (SocketException) { }
+			catch (IOException) { }
 		}
 
 		private void DisconnectBrain(bool gracefulFlush = false)
@@ -723,13 +786,19 @@ namespace NinjaTrader.NinjaScript.Indicators
 				FlushOutboundDrain();
 			lock (streamLock)
 			{
-				try { netStream?.Shutdown(SocketShutdown.Send); } catch { }
+				try
+				{
+					if (tcpClient != null && tcpClient.Client != null && tcpClient.Connected)
+						tcpClient.Client.Shutdown(SocketShutdown.Send);
+				}
+				catch { }
 				try { netStream?.Close(); } catch { }
 				try { tcpClient?.Close(); } catch { }
 				netStream = null;
 				tcpClient = null;
 			}
 			handshakeComplete = false;
+			ResetUnackedSendCursor();
 			lock (statusLock)
 				serverStatus.TcpConnected = false;
 		}
@@ -849,12 +918,52 @@ namespace NinjaTrader.NinjaScript.Indicators
 		{
 			if (!EnableSender)
 				return;
-			if (outboundQueue.Count >= MaxQueueSize)
+			if (TryGetMarketSeq(json, out long seq))
+				EnqueueMarketJson(json, seq);
+			else
+				EnqueueControlJson(json);
+		}
+
+		private void EnqueueControlJson(string json)
+		{
+			if (PendingOutboundCount() >= MaxQueueSize)
 			{
 				Interlocked.Increment(ref droppedEvents);
 				return;
 			}
-			outboundQueue.Enqueue(EncodeFrame(json));
+			controlOutbound.Enqueue(EncodeFrame(json));
+		}
+
+		private void EnqueueMarketJson(string json, long seq)
+		{
+			if (PendingOutboundCount() >= MaxQueueSize)
+			{
+				Interlocked.Increment(ref droppedEvents);
+				return;
+			}
+			lock (unackedLock)
+			{
+				unackedMarket.Add(new UnackedMarketFrame { Seq = seq, Frame = EncodeFrame(json) });
+			}
+		}
+
+		private int PendingOutboundCount()
+		{
+			lock (unackedLock)
+				return unackedMarket.Count + controlOutbound.Count;
+		}
+
+		private static bool TryGetMarketSeq(string json, out long seq)
+		{
+			seq = 0;
+			if (json.IndexOf("\"depth_event\"", StringComparison.Ordinal) < 0
+				&& json.IndexOf("\"market_data\"", StringComparison.Ordinal) < 0
+				&& json.IndexOf("\"gap_event\"", StringComparison.Ordinal) < 0)
+				return false;
+			if (!JsonTryULong(json, "local_seq", out ulong u))
+				return false;
+			seq = (long)u;
+			return seq > 0;
 		}
 
 		private static byte[] EncodeFrame(string json)

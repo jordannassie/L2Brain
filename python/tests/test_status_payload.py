@@ -17,3 +17,5 @@ def test_last_accepted_zero_when_no_events():
     state = ServiceState()
     payload = status_payload(state, message_type="hello_ack")
     assert payload["last_accepted_market_seq"] == 0
+    assert payload["last_received_market_seq"] == 0
+    assert payload["market_duplicates_suppressed"] == 0

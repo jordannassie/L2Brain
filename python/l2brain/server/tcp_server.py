@@ -62,6 +62,13 @@ class ClientSession:
                 for msg in messages:
                     if self._superseded:
                         break
+                    if (
+                        self.recording.owner_connection_id is not None
+                        and self.recording.owner_connection_id != self.connection_id
+                        and msg.get("type") != MessageType.HELLO
+                    ):
+                        self._superseded = True
+                        break
                     await self._dispatch_incoming(msg, writer)
                 if self._superseded:
                     break
@@ -137,6 +144,14 @@ class ClientSession:
         except asyncio.QueueFull:
             self.state.dropped_events += 1
             self.state.last_integrity_note = "queue_overflow"
+            return
+
+        seq = msg.get("local_seq")
+        if seq is not None and uses_market_seq(str(msg_type)):
+            self.state.last_received_market_seq = max(
+                self.state.last_received_market_seq,
+                int(seq),
+            )
 
     async def _handle_hello(self, msg: dict[str, Any], writer: asyncio.StreamWriter) -> None:
         err = validate_message(msg, supported_version=self.settings.supported_protocol_version)
@@ -159,23 +174,36 @@ class ClientSession:
             last_seq=int(last_seq) if last_seq is not None else None,
         )
 
-        try:
-            self.owned_parquet = ParquetSessionWriter(
-                self.settings.data_dir,
-                self.state.session_id,
-                self.settings.parquet_flush_rows,
-                self.settings.parquet_flush_seconds,
-            )
-            self.owned_parquet.write_session_meta(msg)
-            self.recording.parquet = self.owned_parquet
+        session_id = self.state.session_id
+        existing = self.recording.parquet
+        if (
+            existing is not None
+            and existing.session_id == session_id
+            and not existing.is_closed
+        ):
+            self.owned_parquet = existing
             self.recording.owner_connection_id = self.connection_id
-        except ParquetIOError as exc:
-            self.state.storage_error = str(exc)
-            await self._send(
-                writer,
-                {"type": MessageType.ERROR, "message": f"storage_init_failed:{exc}"},
-            )
-            return
+            self.owned_parquet.write_session_meta(msg)
+            _sync_parquet_counters(self.state, self.owned_parquet)
+        else:
+            try:
+                self.owned_parquet = ParquetSessionWriter(
+                    self.settings.data_dir,
+                    session_id,
+                    self.settings.parquet_flush_rows,
+                    self.settings.parquet_flush_seconds,
+                )
+                self.owned_parquet.write_session_meta(msg)
+                self.recording.parquet = self.owned_parquet
+                self.recording.owner_connection_id = self.connection_id
+                _sync_parquet_counters(self.state, self.owned_parquet)
+            except ParquetIOError as exc:
+                self.state.storage_error = str(exc)
+                await self._send(
+                    writer,
+                    {"type": MessageType.ERROR, "message": f"storage_init_failed:{exc}"},
+                )
+                return
 
         if self.recording.pipeline is None:
             self.recording.pipeline = MarketPipeline(self.settings.data_dir, self.state)
@@ -222,6 +250,14 @@ def _sync_queue_stats(recording: RecordingContext) -> None:
     if pw and recording.state:
         recording.state.parquet_buffer_depth = pw.buffer_depth_rows
         recording.state.parquet_buffer_trades = pw.buffer_trade_rows
+        _sync_parquet_counters(recording.state, pw)
+
+
+def _sync_parquet_counters(state: ServiceState, pw: ParquetSessionWriter) -> None:
+    state.depth_events_committed = pw.depth_events_committed
+    state.trade_events_committed = pw.trade_events_committed
+    state.parquet_buffer_depth = pw.buffer_depth_rows
+    state.parquet_buffer_trades = pw.buffer_trade_rows
 
 
 def _handle_storage_failure(
@@ -255,16 +291,21 @@ async def ingest_worker(
         try:
             msg_type = msg.get("type")
             seq = msg.get("local_seq")
+            duplicate = False
             if seq is not None and uses_market_seq(str(msg_type)):
                 note = state.seq.observe_market(int(seq))
-                if note and note != "duplicate_seq":
-                    state.last_integrity_note = note
-                elif note == "duplicate_seq":
+                if note == "duplicate_seq":
+                    state.market_duplicates_suppressed += 1
                     state.last_integrity_note = "duplicate_seq"
+                    duplicate = True
+                elif note:
+                    state.last_integrity_note = note
 
             pw = recording.parquet
             try:
-                if msg_type == MessageType.DEPTH_EVENT:
+                if duplicate:
+                    pass
+                elif msg_type == MessageType.DEPTH_EVENT:
                     state.depth_events += 1
                     if pw:
                         pw.append_depth(msg)
@@ -286,7 +327,11 @@ async def ingest_worker(
                 logger.exception("parquet write failed")
                 _handle_storage_failure(settings, state, recording, exc)
 
-            if recording.pipeline and msg_type in (MessageType.DEPTH_EVENT, MessageType.MARKET_DATA):
+            if (
+                not duplicate
+                and recording.pipeline
+                and msg_type in (MessageType.DEPTH_EVENT, MessageType.MARKET_DATA)
+            ):
                 recording.pipeline.on_message(msg)
 
             state.ingest_queue_depth = ingest_queue.qsize()
