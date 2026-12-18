@@ -31,17 +31,23 @@ class Settings:
     data_dir: Path = _data_dir()
     queue_maxsize: int = 50_000
     parquet_flush_rows: int = 2_000
-    parquet_flush_seconds: float = 5.0
+    parquet_flush_seconds: float = 2.0
     supported_protocol_version: int = 1
+    recorder_only: bool = True
 
     @staticmethod
     def load() -> Settings:
         host = _clean_env(os.environ.get("L2BRAIN_HOST"), "127.0.0.1")
         port = int(_clean_env(os.environ.get("L2BRAIN_PORT"), "7878"))
         q = int(_clean_env(os.environ.get("L2BRAIN_QUEUE_MAX"), "50000"))
+        rec = _clean_env(os.environ.get("L2BRAIN_RECORDER_ONLY"), "1")
+        recorder_only = rec not in ("0", "false", "False", "no")
+        flush_rows = int(_clean_env(os.environ.get("L2BRAIN_PARQUET_FLUSH_ROWS"), "2000"))
         return Settings(
             host=host,
             port=port,
             data_dir=_data_dir(),
             queue_maxsize=q,
+            parquet_flush_rows=flush_rows,
+            recorder_only=recorder_only,
         )

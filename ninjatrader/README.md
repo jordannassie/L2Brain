@@ -6,6 +6,10 @@
 3. On a chart with **Level II** data, add indicator **L2Brain**.
 4. Ensure the Python service is running (`scripts\start.bat`) before enabling the indicator.
 
+## Recorder thread model
+
+`OnMarketDepth` / `OnMarketData` only perform a bounded `ConcurrentQueue` enqueue (drop + increment `client_dropped_events` when full). All TCP connect, send, ack pruning, and reconnect logic runs on the background **L2Brain-Sender** thread. Socket writes never run under locks shared with the market handlers.
+
 ## Chart HUD
 
 - Fixed panel (default **top right**; change **Dashboard position** in indicator settings).

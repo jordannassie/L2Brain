@@ -14,6 +14,8 @@ def _ui_state(state: ServiceState) -> str:
     integrity = state.data_integrity
     if integrity not in ("ok", "idle"):
         return "ERROR"
+    if state.recorder_only:
+        return "RECORDING"
     if state.signal_state == "buy":
         return "TRADE_BUY"
     if state.signal_state == "sell":
@@ -49,7 +51,9 @@ def status_payload(state: ServiceState, *, message_type: str) -> dict[str, Any]:
         "storage_error": state.storage_error,
         "last_accepted_market_seq": state.seq.last_seq if state.seq.last_seq is not None else 0,
         "last_received_market_seq": state.last_received_market_seq,
+        "last_durable_market_seq": state.last_durable_market_seq,
         "market_duplicates_suppressed": state.market_duplicates_suppressed,
+        "recorder_only": state.recorder_only,
     }
     if state.opportunity:
         payload["opportunity"] = state.opportunity

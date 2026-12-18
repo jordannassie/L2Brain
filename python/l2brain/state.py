@@ -33,7 +33,9 @@ class ServiceState:
     parquet_buffer_trades: int = 0
     client_dropped_events: int = 0
     last_received_market_seq: int = 0
+    last_durable_market_seq: int = 0
     market_duplicates_suppressed: int = 0
+    recorder_only: bool = True
     last_integrity_note: str = "ok"
     _eps_window_start: float = field(default_factory=time.monotonic)
     _eps_window_count: int = 0

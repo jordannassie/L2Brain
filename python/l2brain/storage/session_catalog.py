@@ -44,6 +44,25 @@ def _mark_quarantined(manifest_path: Path, reason: str) -> None:
     )
 
 
+def mark_ml_ineligible(data_dir: Path, session_id: str, reason: str) -> None:
+    """Flag session manifest without moving or deleting data."""
+    folder = session_dir(data_dir, session_id)
+    manifest_path = folder / MANIFEST
+    if manifest_path.exists():
+        try:
+            data = load_json(manifest_path)
+        except Exception:
+            data = {}
+    else:
+        data = {"session_id": session_id, "format": "chunk_v1"}
+    data["ml_eligible"] = False
+    data["ml_ineligible_reason"] = reason
+    data["ml_ineligible_at"] = datetime.now(timezone.utc).isoformat()
+    folder.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(__import__("json").dumps(data, indent=2), encoding="utf-8")
+    logger.warning("session %s marked ml_ineligible: %s", session_id, reason)
+
+
 def quarantine_session(data_dir: Path, session_id: str, reason: str) -> Path:
     """Move session folder to quarantine; never deletes raw bytes."""
     src = session_dir(data_dir, session_id)
@@ -68,6 +87,8 @@ def validate_session_folder(folder: Path) -> tuple[bool, str]:
             return False, f"manifest_invalid:{exc}"
         if manifest.get("quarantined"):
             return False, "quarantined"
+        if manifest.get("ml_eligible") is False:
+            return False, "ml_ineligible"
         for chunk in manifest.get("depth_chunks", []):
             p = folder / chunk
             if not validate_parquet_file(p):

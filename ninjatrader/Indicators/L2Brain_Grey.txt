@@ -1,0 +1,27 @@
+# L2Brain grey recorder HUD (reference)
+
+Recorder-only mode: compact fixed panel + WPF ACCEPT / SKIP / EXIT (hotkeys F8–F11).
+No live ML/trade chrome; execution remains simulation-only and off by default.
+
+## Colors (background)
+
+| State | RGB | When |
+|-------|-----|------|
+| Grey | 90, 90, 96 | RECORDING / recorder_only |
+| Orange | 180, 95, 30 | DISCONNECTED / ERROR |
+| Green / Red | 22,120,52 / 160,40,40 | Trade (disabled in recorder_only) |
+
+Font: Consolas 9, white text, ~96% opacity.
+
+## Layout
+
+  L2Brain · RECORDING
+          rcv      cmt    pnd
+  L2      ...
+  Trd     ...
+  int  ok            seq  N
+  mdl  recorder      que  N
+  F8 Accept · F9 Skip · F10 Off · F11 Exit
+
+Ack watermark: prune unacked frames only on contiguous `last_durable_market_seq`.
+Never reset send cursor on prune; reset only on TCP disconnect for replay.

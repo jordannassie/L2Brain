@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,9 +65,11 @@ class ParquetSessionWriter:
         self.bytes_written = 0
         self.depth_events_committed = 0
         self.trade_events_committed = 0
+        self.durable_market_seq = 0
         self._depth_chunk_idx = 0
         self._trade_chunk_idx = 0
         self._closed = False
+        self._lock = threading.Lock()
         self._manifest_path = self.session_dir / MANIFEST
         self._manifest: dict[str, Any] = {
             "session_id": session_id,
@@ -86,6 +89,7 @@ class ParquetSessionWriter:
             self._trade_chunk_idx = len(self._manifest.get("trade_chunks", []))
             self.depth_events_committed = int(self._manifest.get("depth_rows_committed", 0))
             self.trade_events_committed = int(self._manifest.get("trade_rows_committed", 0))
+            self.durable_market_seq = int(self._manifest.get("durable_market_seq", 0))
 
     def write_session_meta(self, hello: dict[str, Any]) -> None:
         meta_path = self.session_dir / "session_meta.json"
@@ -107,16 +111,16 @@ class ParquetSessionWriter:
         return self._closed
 
     def append_depth(self, msg: dict[str, Any]) -> None:
-        self._ensure_open()
-        now_ms = int(time.time() * 1000)
-        self._depth_rows.append(self._depth_row(msg, now_ms))
-        self._maybe_flush()
+        with self._lock:
+            self._ensure_open()
+            now_ms = int(time.time() * 1000)
+            self._depth_rows.append(self._depth_row(msg, now_ms))
 
     def append_trade(self, msg: dict[str, Any]) -> None:
-        self._ensure_open()
-        now_ms = int(time.time() * 1000)
-        self._trade_rows.append(self._trade_row(msg, now_ms))
-        self._maybe_flush()
+        with self._lock:
+            self._ensure_open()
+            now_ms = int(time.time() * 1000)
+            self._trade_rows.append(self._trade_row(msg, now_ms))
 
     def _depth_row(self, msg: dict[str, Any], now_ms: int) -> dict[str, Any]:
         return {
@@ -151,26 +155,38 @@ class ParquetSessionWriter:
             "ingest_ts_ms": now_ms,
         }
 
-    def _maybe_flush(self) -> None:
-        total = len(self._depth_rows) + len(self._trade_rows)
-        if total >= self.flush_rows or (time.monotonic() - self._last_flush) >= self.flush_seconds:
-            self.flush()
+    def should_flush(self) -> bool:
+        with self._lock:
+            total = len(self._depth_rows) + len(self._trade_rows)
+            return total >= self.flush_rows or (
+                total > 0 and (time.monotonic() - self._last_flush) >= self.flush_seconds
+            )
 
-    def flush(self) -> None:
-        if self._closed:
-            return
-        if self._depth_rows:
-            self._write_chunk("depth", DEPTH_SCHEMA, self._depth_rows, self._depth_chunk_idx)
-            self.depth_events_committed += len(self._depth_rows)
-            self._depth_chunk_idx += 1
-            self._depth_rows.clear()
-        if self._trade_rows:
-            self._write_chunk("trade", TRADE_SCHEMA, self._trade_rows, self._trade_chunk_idx)
-            self.trade_events_committed += len(self._trade_rows)
-            self._trade_chunk_idx += 1
-            self._trade_rows.clear()
-        self._last_flush = time.monotonic()
-        self._persist_manifest()
+    def flush(self) -> int:
+        """Flush buffers to disk; returns highest market local_seq made durable."""
+        with self._lock:
+            if self._closed:
+                return self.durable_market_seq
+            max_seq = 0
+            for row in self._depth_rows:
+                max_seq = max(max_seq, int(row["local_seq"]))
+            for row in self._trade_rows:
+                max_seq = max(max_seq, int(row["local_seq"]))
+            if self._depth_rows:
+                self._write_chunk("depth", DEPTH_SCHEMA, self._depth_rows, self._depth_chunk_idx)
+                self.depth_events_committed += len(self._depth_rows)
+                self._depth_chunk_idx += 1
+                self._depth_rows.clear()
+            if self._trade_rows:
+                self._write_chunk("trade", TRADE_SCHEMA, self._trade_rows, self._trade_chunk_idx)
+                self.trade_events_committed += len(self._trade_rows)
+                self._trade_chunk_idx += 1
+                self._trade_rows.clear()
+            if max_seq:
+                self.durable_market_seq = max(self.durable_market_seq, max_seq)
+            self._last_flush = time.monotonic()
+            self._persist_manifest()
+            return self.durable_market_seq
 
     def _write_chunk(
         self, kind: str, schema: pa.Schema, rows: list[dict[str, Any]], idx: int
@@ -198,6 +214,7 @@ class ParquetSessionWriter:
     def _persist_manifest(self) -> None:
         self._manifest["depth_rows_committed"] = self.depth_events_committed
         self._manifest["trade_rows_committed"] = self.trade_events_committed
+        self._manifest["durable_market_seq"] = self.durable_market_seq
         atomic_write_json(self._manifest_path, self._manifest)
 
     def _ensure_open(self) -> None:

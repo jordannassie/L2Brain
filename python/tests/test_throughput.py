@@ -1,5 +1,4 @@
 import asyncio
-import json
 import time
 from pathlib import Path
 
@@ -7,7 +6,8 @@ import pytest
 
 from l2brain.config import Settings
 from l2brain.protocol.codec import decode_messages, encode_message
-from l2brain.server.tcp_server import ClientSession, RecordingContext, drain_ingest_queue, ingest_worker
+from l2brain.server.tcp_server import ClientSession, RecordingContext, drain_hub_ingest
+from l2brain.server.test_stack import RecorderTestStack
 from l2brain.state import ServiceState
 
 
@@ -21,18 +21,17 @@ async def test_sustained_ingest_5k_eps(tmp_path: Path):
         queue_maxsize=100_000,
         parquet_flush_rows=500,
         parquet_flush_seconds=0.25,
+        recorder_only=True,
     )
     state = ServiceState()
-    recording = RecordingContext()
-    recording.ingest_queue = asyncio.Queue(maxsize=100_000)
-    recording.state = state
-    q = recording.ingest_queue
-    worker = asyncio.create_task(ingest_worker(settings, state, q, recording))
+    stack = RecorderTestStack(settings, state)
 
     async def run_burst(events: int, start_seq: int, session_id: str) -> None:
+        hub = stack.hub
+        recording = stack.recording
+
         async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            recording.ingest_queue = q
-            session = ClientSession(settings, state, recording, q)
+            session = ClientSession(settings, state, recording)
             await session.handle(reader, writer)
 
         server = await asyncio.start_server(handler, "127.0.0.1", 0)
@@ -63,22 +62,23 @@ async def test_sustained_ingest_5k_eps(tmp_path: Path):
             t0 = time.perf_counter()
             for i in range(events):
                 seq = start_seq + i
-                msg = {
-                    "type": "depth_event" if i % 2 == 0 else "market_data",
-                    "local_seq": seq,
-                    "instrument": "NQ 03-26",
-                    "ts_exchange_ms": 1,
-                    "ts_local_ms": 1,
-                    "side": "Bid",
-                    "operation": "Add",
-                    "position": 0,
-                    "price": 100.0,
-                    "volume": 1,
-                    "market_data_type": "Bid" if i % 2 == 0 else "Last",
-                    "best_bid": 100.0,
-                    "best_ask": 100.25,
-                }
-                if msg["type"] == "market_data":
+                if i % 2 == 0:
+                    msg = {
+                        "type": "depth_event",
+                        "local_seq": seq,
+                        "instrument": "NQ 03-26",
+                        "ts_exchange_ms": 1,
+                        "ts_local_ms": 1,
+                        "side": "Bid",
+                        "operation": "Add",
+                        "position": 0,
+                        "price": 100.0,
+                        "volume": 1,
+                        "market_data_type": "Bid",
+                        "best_bid": 100.0,
+                        "best_ask": 100.25,
+                    }
+                else:
                     msg = {
                         "type": "market_data",
                         "local_seq": seq,
@@ -104,7 +104,7 @@ async def test_sustained_ingest_5k_eps(tmp_path: Path):
             deadline = time.monotonic() + 30
             while (state.depth_events + state.trade_events) < events and time.monotonic() < deadline:
                 await asyncio.sleep(0.05)
-            await drain_ingest_queue(q, timeout_s=20)
+            await drain_hub_ingest(hub, timeout_s=20)
             writer.close()
             await writer.wait_closed()
 
@@ -112,11 +112,8 @@ async def test_sustained_ingest_5k_eps(tmp_path: Path):
     assert state.depth_events + state.trade_events >= 5000
     assert state.data_integrity == "ok"
 
-    # Reconnect burst
     last = state.seq.last_seq or 5000
     await run_burst(1000, last + 1, "load-1")
     assert state.data_integrity == "ok"
 
-    worker.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await worker
+    await stack.close()

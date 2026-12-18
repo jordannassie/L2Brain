@@ -29,8 +29,21 @@ copy /Y "%SRC%\README.md" "%INSTALL%\README.md" >nul
 copy /Y "%SRC%\AGENTS.md" "%INSTALL%\AGENTS.md" >nul
 copy /Y "%SRC%\ROADMAP.md" "%INSTALL%\ROADMAP.md" >nul
 
-call "%INSTALL%\python\.venv\Scripts\activate.bat"
-pip install -e "%INSTALL%\python\.[dev]" 
+if exist "%INSTALL%\python\.venv\Scripts\activate.bat" (
+  call "%INSTALL%\python\.venv\Scripts\activate.bat"
+  pip install -e "%INSTALL%\python\.[dev]"
+)
+set "NT8_IND=%USERPROFILE%\Documents\NinjaTrader 8\bin\Custom\Indicators"
+if exist "%NT8_IND%" (
+  if exist "%INSTALL%\ninjatrader\Indicators\L2Brain.cs" (
+    copy /Y "%INSTALL%\ninjatrader\Indicators\L2Brain.cs" "%NT8_IND%\L2Brain.cs" >nul
+    echo Installed indicator to %NT8_IND%\L2Brain.cs
+  )
+) else (
+  echo NinjaTrader Indicators folder not found — copy ninjatrader\Indicators\L2Brain.cs manually.
+)
+copy /Y "%INSTALL%\ninjatrader\Indicators\L2Brain.txt" "%INSTALL%\L2Brain.txt" >nul 2>nul
 echo.
-echo Update complete. Copy ninjatrader\Indicators\L2Brain.cs to NinjaTrader and press F5.
+echo Update complete. Open NinjaScript Editor and press F5 to compile.
+set L2BRAIN_RECORDER_ONLY=1
 exit /b 0

@@ -1,12 +1,12 @@
 import asyncio
-import json
 from pathlib import Path
 
 import pytest
 
 from l2brain.config import Settings
 from l2brain.protocol.codec import decode_messages, encode_message
-from l2brain.server.tcp_server import ClientSession, RecordingContext, ingest_worker
+from l2brain.server.tcp_server import ClientSession
+from l2brain.server.test_stack import RecorderTestStack
 from l2brain.state import ServiceState
 
 
@@ -19,17 +19,13 @@ async def test_heartbeat_ack(tmp_path: Path):
         queue_maxsize=1000,
         parquet_flush_rows=50,
         parquet_flush_seconds=0.1,
+        recorder_only=True,
     )
     state = ServiceState()
-    recording = RecordingContext()
-    recording.ingest_queue = None
-    recording.state = state
-    q: asyncio.Queue = asyncio.Queue(maxsize=1000)
-    recording.ingest_queue = q
-    worker = asyncio.create_task(ingest_worker(settings, state, q, recording))
+    stack = RecorderTestStack(settings, state)
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        session = ClientSession(settings, state, recording, q)
+        session = ClientSession(settings, state, stack.recording)
         await session.handle(reader, writer)
 
     server = await asyncio.start_server(handler, "127.0.0.1", 0)
@@ -43,7 +39,7 @@ async def test_heartbeat_ack(tmp_path: Path):
         "instrument": "NQ",
         "contract": "NQ",
     }
-    heartbeat = {"type": "heartbeat", "local_seq": 99, "ts_local_ms": 1}
+    heartbeat = {"type": "heartbeat", "ts_local_ms": 1}
 
     async with server:
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -58,7 +54,8 @@ async def test_heartbeat_ack(tmp_path: Path):
             for m in msgs:
                 if m.get("type") == "hello_ack":
                     acked = True
-                    assert m.get("model_status") == "no_model"
+                    assert m.get("recorder_only") is True
+                    assert m.get("model_status") == "recorder"
                     assert m.get("signal_state") == "none"
             if acked:
                 break
@@ -77,6 +74,7 @@ async def test_heartbeat_ack(tmp_path: Path):
                 if m.get("type") == "heartbeat_ack":
                     got_hb = True
                     assert "depth_events" in m
+                    assert "last_durable_market_seq" in m
             if got_hb:
                 break
         assert got_hb
@@ -84,6 +82,4 @@ async def test_heartbeat_ack(tmp_path: Path):
         writer.close()
         await writer.wait_closed()
 
-    worker.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await worker
+    await stack.close()

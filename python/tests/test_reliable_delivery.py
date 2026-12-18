@@ -11,7 +11,8 @@ import pytest
 
 from l2brain.config import Settings
 from l2brain.protocol.codec import decode_messages, encode_message
-from l2brain.server.tcp_server import ClientSession, RecordingContext, drain_ingest_queue, ingest_worker
+from l2brain.server.tcp_server import ClientSession, drain_hub_ingest
+from l2brain.server.test_stack import RecorderTestStack
 from l2brain.state import ServiceState
 
 TOTAL = 100
@@ -115,18 +116,14 @@ async def test_forced_reset_reconnect_preserves_parquet_counts(tmp_path: Path):
         queue_maxsize=50_000,
         parquet_flush_rows=25,
         parquet_flush_seconds=0.1,
+        recorder_only=True,
     )
     state = ServiceState()
-    recording = RecordingContext()
-    q: asyncio.Queue = asyncio.Queue(maxsize=50_000)
-    recording.ingest_queue = q
-    recording.state = state
-    worker = asyncio.create_task(ingest_worker(settings, state, q, recording))
+    stack = RecorderTestStack(settings, state)
     session_id = "reliable-reset"
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        recording.ingest_queue = q
-        await ClientSession(settings, state, recording, q).handle(reader, writer)
+        await ClientSession(settings, state, stack.recording).handle(reader, writer)
 
     server = await asyncio.start_server(handler, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
@@ -146,9 +143,10 @@ async def test_forced_reset_reconnect_preserves_parquet_counts(tmp_path: Path):
         await _hello(w2, r2, session_id, last_market_seq=resume)
         await _send_range(w2, resume + 1, TOTAL - resume)
         await _wait_received(state, TOTAL)
-        await drain_ingest_queue(q, timeout_s=15)
-        if recording.parquet:
-            recording.parquet.flush()
+        deadline = time.monotonic() + 15
+        while (state.depth_events + state.trade_events) < TOTAL and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        await stack.drain(timeout_s=15)
         w2.close()
         await w2.wait_closed()
 
@@ -159,9 +157,7 @@ async def test_forced_reset_reconnect_preserves_parquet_counts(tmp_path: Path):
     assert d_rows == TOTAL_DEPTH
     assert t_rows == TOTAL_TRADE
 
-    worker.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await worker
+    await stack.close()
 
 
 @pytest.mark.asyncio
@@ -171,18 +167,14 @@ async def test_duplicate_market_event_suppressed(tmp_path: Path):
         queue_maxsize=10_000,
         parquet_flush_rows=50,
         parquet_flush_seconds=0.5,
+        recorder_only=True,
     )
     state = ServiceState()
-    recording = RecordingContext()
-    q: asyncio.Queue = asyncio.Queue(maxsize=10_000)
-    recording.ingest_queue = q
-    recording.state = state
-    worker = asyncio.create_task(ingest_worker(settings, state, q, recording))
+    stack = RecorderTestStack(settings, state)
     session_id = "reliable-dedup"
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        recording.ingest_queue = q
-        await ClientSession(settings, state, recording, q).handle(reader, writer)
+        await ClientSession(settings, state, stack.recording).handle(reader, writer)
 
     server = await asyncio.start_server(handler, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
@@ -192,21 +184,17 @@ async def test_duplicate_market_event_suppressed(tmp_path: Path):
         await _hello(writer, reader, session_id)
         await _send_range(writer, 1, 20)
         await _wait_received(state, 20)
-        await drain_ingest_queue(q, timeout_s=10)
+        await stack.drain(timeout_s=10)
         dup = _event_msg(21)
         writer.write(encode_message(dup))
         writer.write(encode_message(dup))
         await writer.drain()
         await _wait_received(state, 21)
-        await drain_ingest_queue(q, timeout_s=10)
-        if recording.parquet:
-            recording.parquet.flush()
+        await stack.drain(timeout_s=10)
         writer.close()
         await writer.wait_closed()
 
     assert state.market_duplicates_suppressed >= 1
     assert state.depth_events + state.trade_events == 21
 
-    worker.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await worker
+    await stack.close()
